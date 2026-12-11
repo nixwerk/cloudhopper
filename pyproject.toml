@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=69", "setuptools-scm[toml]>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloudhopper"
+dynamic = ["version"]
+description = "Portable TUI cloud file manager powered by rclone with optional native provider enhancements"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "CloudHopper contributors"}]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Archiving :: Backup",
+  "Topic :: Utilities",
+]
+dependencies = [
+  "platformdirs>=4.0",
+  "prompt-toolkit>=3.0.40",
+  "rich>=13.0",
+  "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+drime = ["pydrime"]
+vaultconfig = ["vaultconfig"]
+all = ["pydrime", "vaultconfig"]
+dev = [
+  "build>=1.2",
+  "pytest>=8.0",
+  "ruff>=0.6",
+  "setuptools-scm[toml]>=8",
+]
+
+[project.scripts]
+cloudhopper = "cloudhopper.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cloudhopper*"]
+
+[tool.setuptools_scm]
+write_to = "cloudhopper/_version.py"
+fallback_version = "0.1.0.dev0"
+version_scheme = "guess-next-dev"
+local_scheme = "node-and-date"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

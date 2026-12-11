@@ -221,3 +221,5 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+cloudhopper/_version.py
+context_cloudhopper*.*

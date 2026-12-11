@@ -1,0 +1,18 @@
+schema_version = 3
+
+[project]
+uuid = "101e4726-133f-438a-8e38-e6e388e65ba1"
+name = "cloudhopper"
+
+[ledgers.taskledger.mounts.data]
+storage = "external"
+root = "../ledger"
+
+[ledgers.taskledger.mounts.runtime]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.logs]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.indexes]
+storage = "cache"
