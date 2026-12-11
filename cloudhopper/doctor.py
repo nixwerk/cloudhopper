@@ -9,7 +9,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 
-from cloudhopper.backends.rclone import RcloneRunner
+from cloudhopper.backends.rclone import RcloneError, RcloneRunner
 from cloudhopper.config import AppConfig
 
 
@@ -57,7 +57,7 @@ async def run_checks(config: AppConfig) -> list[Check]:
     else:
         try:
             version = await runner.version()
-        except Exception as exc:  # diagnostics must keep going
+        except RcloneError as exc:
             checks.append(Check("rclone", False, str(exc)))
         else:
             checks.append(Check("rclone", True, f"{version} ({executable})"))

@@ -28,6 +28,8 @@ dependencies = [
   "prompt-toolkit>=3.0.40",
   "rich>=13.0",
   "tomli>=2.0; python_version < '3.11'",
+  "tomli-w>=1.0",
+  "syncengine>=0.4,<0.5",
 ]
 
 [project.optional-dependencies]

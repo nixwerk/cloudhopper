@@ -73,4 +73,14 @@ def load_config(
 
 
 def example_config() -> str:
-    return """# CloudHopper configuration\n[app]\nleft = "."\nright = "~"\n\n[rclone]\nexecutable = "rclone"\n# config_path = "~/.config/rclone/rclone.conf"\n\n[vaultconfig]\n# directory = "~/.config/vaultconfig"\n"""
+    return (
+        "# CloudHopper configuration\n"
+        "[app]\n"
+        'left = "."\n'
+        'right = "~"\n\n'
+        "[rclone]\n"
+        'executable = "rclone"\n'
+        '# config_path = "~/.config/rclone/rclone.conf"\n\n'
+        "[vaultconfig]\n"
+        '# directory = "~/.config/vaultconfig"\n'
+    )
