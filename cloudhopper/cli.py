@@ -12,7 +12,13 @@ from rich.table import Table
 
 from cloudhopper import __version__
 from cloudhopper.backends.rclone import RcloneError, RcloneRunner
-from cloudhopper.config import AppConfig, example_config, load_config
+from cloudhopper.config import (
+    AppConfig,
+    bootstrap_config,
+    default_config_file,
+    example_config,
+    load_config,
+)
 from cloudhopper.credentials import CredentialResolutionError, CredentialResolver
 from cloudhopper.doctor import run_checks
 from cloudhopper.errors import CloudHopperError
@@ -37,7 +43,17 @@ def _parser() -> argparse.ArgumentParser:
         "doctor", help="Check Python, terminal, rclone and optional integrations"
     )
     sub.add_parser("remotes", help="List configured rclone remotes")
-    sub.add_parser("config-example", help="Print an example CloudHopper config")
+    config = sub.add_parser(
+        "config", help="Manage machine-wide CloudHopper configuration"
+    )
+    config_commands = config.add_subparsers(dest="config_command", required=True)
+    config_commands.add_parser("path", help="Show the configuration file path")
+    config_commands.add_parser(
+        "init", help="Create the configuration and local data files"
+    )
+    config_commands.add_parser("show", help="Show resolved machine configuration")
+    config_commands.add_parser("validate", help="Validate the configuration file")
+    sub.add_parser("config-example", help="Print a deprecated example configuration")
     job = sub.add_parser("job", help="Inspect saved backup job profiles")
     job_commands = job.add_subparsers(dest="job_command", required=True)
     validate = job_commands.add_parser(
@@ -73,6 +89,53 @@ async def _doctor(config_path: str | None, data_dir: str | None) -> int:
         if all(check.ok for check in checks if check.name in {"Python", "rclone"})
         else 1
     )
+
+
+def _config_command(args: argparse.Namespace) -> int:
+    if args.config_command == "path":
+        path = (
+            Path(args.config).expanduser().absolute()
+            if args.config
+            else default_config_file()
+        )
+        print(path)
+        return 0
+    try:
+        config = (
+            bootstrap_config(args.config, args.data_dir)
+            if args.config_command == "init"
+            else load_config(args.config, args.data_dir)
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        Console(stderr=True).print(f"Configuration error: {exc}", markup=False)
+        return 2
+    if args.config_command == "init":
+        state = "initialized" if config.startup_notice else "ready"
+        print(f"CloudHopper configuration {state}: {config.config_file}")
+        return 0
+    if args.config_command == "validate":
+        if not config.config_file.is_file():
+            Console(stderr=True).print(
+                f"Configuration file does not exist: {config.config_file}", markup=False
+            )
+            return 2
+        print(f"Configuration is valid: {config.config_file}")
+        return 0
+
+    values = (
+        ("Config file", config.config_file),
+        ("Config directory", config.paths.config_dir),
+        ("Data directory", config.paths.data_dir),
+        ("Jobs directory", config.paths.jobs_dir),
+        ("Remote registry", config.paths.remotes_file),
+        ("VaultConfig directory", config.paths.vaultconfig_dir),
+        ("rclone executable", config.rclone.executable),
+        ("rclone config", config.rclone.config_path),
+        ("Default provisioning", config.rclone.provision),
+    )
+    for label, value in values:
+        print(f"{label}: {value}")
+    return 0
 
 
 async def _remotes(config_path: str | None, data_dir: str | None) -> int:
@@ -246,11 +309,16 @@ async def _backup_run(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "config":
+        return _config_command(args)
     if args.command == "doctor":
         return asyncio.run(_doctor(args.config, args.data_dir))
     if args.command == "remotes":
         return asyncio.run(_remotes(args.config, args.data_dir))
     if args.command == "config-example":
+        Console(stderr=True).print(
+            "config-example is deprecated; use cloudhopper config init.", markup=False
+        )
         print(example_config(), end="")
         return 0
     if args.command == "job" and args.job_command == "validate":
@@ -268,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
-    config = load_config(args.config, args.data_dir)
+    config = bootstrap_config(args.config, args.data_dir)
     try:
         from cloudhopper.tui.app import run_tui
 

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -7,11 +8,19 @@ from cloudhopper.jobs.models import (
     BackupProfile,
     ComparisonSpec,
     DrimeDestination,
+    DrimeEndpoint,
     FilterSpec,
+    JobProfile,
+    LocalEndpoint,
     LocalSource,
+    OperationSpec,
+    ProfileValidationError,
+    RcloneEndpoint,
+    RcloneJobSpec,
     RcloneSpec,
+    UnboundLegacyDrimeEndpoint,
 )
-from cloudhopper.jobs.store import BackupProfileStore
+from cloudhopper.jobs.store import BackupProfileStore, JobStore
 
 
 def _profile(source: Path, *, profile_id="profile-1", name="my-pc"):
@@ -184,3 +193,153 @@ def test_failed_atomic_replace_cleans_temporary_file(tmp_path, monkeypatch):
         store.save(_profile(source))
 
     assert list(store.directory.iterdir()) == []
+
+
+def test_job_store_round_trips_v2_and_exports_only_account_bindings(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-1",
+        name="notebook-backup",
+        left=LocalEndpoint(source),
+        right=DrimeEndpoint("drime-personal", 123, "Notebook", "backup/my_pc"),
+        operation=OperationSpec("sync", "left-to-right", create_destination=True),
+        filters=FilterSpec([".git/", "*.tmp"]),
+        comparison=ComparisonSpec(verify_after_transfer=False),
+        rclone=RcloneJobSpec(transfers=4, checkers=8),
+    )
+    store = JobStore(tmp_path / "jobs")
+
+    saved = store.save(profile)
+    content = saved.read_text(encoding="utf-8")
+    loaded = store.load(saved)
+
+    assert loaded == profile
+    assert loaded.source_endpoint == profile.left
+    assert loaded.destination_endpoint == profile.right
+    assert 'account = "drime-personal"' in content
+    assert "verify_after_transfer = false" in content
+    assert "credential" not in content
+    assert "provision" not in content
+    if os.name == "posix":
+        assert saved.stat().st_mode & 0o777 == 0o600
+
+
+def test_job_store_round_trips_raw_rclone_endpoints(tmp_path):
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-rclone",
+        name="remote-copy",
+        left=RcloneEndpoint("s3-backup", "archive/notebook"),
+        right=LocalEndpoint(tmp_path),
+        operation=OperationSpec(direction="right-to-left"),
+    )
+    store = JobStore(tmp_path / "jobs")
+
+    saved = store.save(profile)
+    loaded = store.load(saved)
+
+    assert loaded == profile
+    assert loaded.source_endpoint == profile.right
+    assert loaded.destination_endpoint == profile.left
+
+
+def test_job_store_migrates_v1_profile_to_matching_account(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    legacy_path = tmp_path / "legacy.toml"
+    BackupProfileStore(tmp_path / "old-jobs").export_file(_profile(source), legacy_path)
+    account = SimpleNamespace(
+        id="drime-personal",
+        provider="drime",
+        credential_ref="env:DRIME_TOKEN",
+    )
+
+    migrated = JobStore().import_file(legacy_path, accounts=[account])
+    exported = JobStore(tmp_path / "jobs").save(migrated)
+    content = exported.read_text(encoding="utf-8")
+
+    assert isinstance(migrated.right, DrimeEndpoint)
+    assert migrated.right.account_id == "drime-personal"
+    assert migrated.operation.mode == "copy"
+    assert migrated.operation.direction == "left-to-right"
+    assert migrated.operation.create_destination is True
+    assert migrated.rclone == RcloneJobSpec(transfers=4, checkers=8)
+    assert "env:DRIME_TOKEN" not in content
+    assert "credential" not in content
+
+
+def test_job_store_keeps_unmatched_v1_credential_unbound_and_unexportable(tmp_path):
+    legacy_path = tmp_path / "legacy.toml"
+    BackupProfileStore(tmp_path / "old-jobs").export_file(
+        _profile(tmp_path / "missing"), legacy_path
+    )
+    store = JobStore(tmp_path / "jobs")
+
+    imported = store.import_file(legacy_path)
+
+    assert isinstance(imported.right, UnboundLegacyDrimeEndpoint)
+    assert imported.needs_rebind
+    assert "env:DRIME_TOKEN" not in repr(imported.right)
+    with pytest.raises(ProfileValidationError, match="rebound"):
+        store.save(imported)
+    assert legacy_path.exists()
+
+
+def test_v2_job_import_rejects_credential_fields(tmp_path):
+    external = tmp_path / "job.toml"
+    external.write_text(
+        """schema_version = 2
+profile_id = "job-1"
+name = "job"
+[operation]
+mode = "copy"
+direction = "left-to-right"
+[left]
+type = "local"
+path = "/source"
+[right]
+type = "drime"
+account = "drime-personal"
+workspace_id = 123
+path = "backup"
+credential = "env:DRIME_TOKEN"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ProfileValidationError, match="unsupported field"):
+        JobStore().load(external)
+
+
+def test_job_store_failed_atomic_replace_cleans_temporary_file(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "jobs")
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-1",
+        name="job",
+        left=LocalEndpoint(tmp_path),
+        right=DrimeEndpoint("drime-personal", 123, None, "backup"),
+    )
+
+    def fail_replace(_source, _target):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("cloudhopper.jobs.store.os.replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        store.save(profile)
+
+    assert list(store.directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("schema_version", [True, 2.0, "2"])
+def test_job_profile_requires_integer_schema_version(tmp_path, schema_version):
+    with pytest.raises(ProfileValidationError, match="schema"):
+        JobProfile(
+            schema_version=schema_version,
+            profile_id="job-1",
+            name="job",
+            left=LocalEndpoint(tmp_path),
+            right=DrimeEndpoint("drime-personal", 123, None, "backup"),
+        )

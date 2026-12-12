@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import shutil
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -19,27 +22,61 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from cloudhopper import __version__
 from cloudhopper.backends.browser import BrowserService
 from cloudhopper.backends.rclone import RcloneError, RcloneRunner
-from cloudhopper.config import AppConfig
-from cloudhopper.credentials import CredentialResolutionError, CredentialResolver
+from cloudhopper.backends.rclone_config import RcloneRemoteProvisioner
+from cloudhopper.config import AppConfig, save_config
+from cloudhopper.credentials import (
+    CredentialResolutionError,
+    CredentialResolver,
+    CredentialStore,
+)
 from cloudhopper.errors import CloudHopperError, DrimeServiceError, SourceScanError
 from cloudhopper.executor import BackupEvent, BackupExecutor, BackupResult
-from cloudhopper.jobs import BackupProfileStore, StoredProfileSummary
-from cloudhopper.jobs.models import ProfileValidationError
+from cloudhopper.jobs import (
+    BackupProfileStore,
+    JobStore,
+    StoredProfileSummary,
+)
+from cloudhopper.jobs.models import (
+    BackupProfile,
+    ComparisonSpec,
+    DrimeDestination,
+    DrimeEndpoint,
+    FilterSpec,
+    JobEndpoint,
+    LocalEndpoint,
+    LocalSource,
+    ProfileValidationError,
+    RcloneEndpoint,
+    RcloneSpec,
+    UnboundLegacyDrimeEndpoint,
+    normalize_destination_path,
+)
 from cloudhopper.models import Entry, Location, TransferPlan, parse_location
 from cloudhopper.planner import BackupPlan, BackupPlanner
 from cloudhopper.providers.drime import DrimeService
+from cloudhopper.remotes import (
+    RemoteAccount,
+    RemoteAccountStore,
+    RemoteRegistryError,
+)
 from cloudhopper.tui.backup_builder import (
     BackupBuilder,
     BackupBuilderError,
     BackupBuilderStage,
 )
 from cloudhopper.tui.exclusions import BackupExclusionEditor
+from cloudhopper.tui.job_builder import JobBuilder, JobBuilderStage
 
 Mode = (
     Literal[
         "go",
         "confirm",
         "help",
+        "settings",
+        "remote-accounts",
+        "endpoint-select",
+        "job-builder",
+        "remote-account-add",
         "transfer",
         "exclusions",
         "exclusion-manager",
@@ -59,6 +96,8 @@ class PaneState:
     marked: set[str] = field(default_factory=set)
     loading: bool = False
     error: str | None = None
+    endpoint: JobEndpoint | None = None
+    rclone_env: Mapping[str, str] | None = field(default=None, repr=False)
 
     @property
     def current(self) -> Entry | None:
@@ -74,17 +113,25 @@ class CloudHopperTUI:
         self.rclone = RcloneRunner(config.rclone_executable, config.rclone_config)
         self.browser = BrowserService(self.rclone)
         self.known_remotes: set[str] = set()
-        self.left = PaneState(Location.local(config.left))
-        self.right = PaneState(Location.local(config.right))
+        self.left = PaneState(
+            Location.local(Path.cwd()), endpoint=LocalEndpoint(Path.cwd())
+        )
+        self.right = PaneState(
+            Location.local(Path.home()), endpoint=LocalEndpoint(Path.home())
+        )
         self.active_index = 0
-        self.status = "Ready"
+        self.status = config.startup_notice or config.migration_notice or "Ready"
         self.mode: Mode = None
+        self.settings_index = 0
+        self.settings_input_field: str | None = None
+        self.settings_input = ""
         self.go_buffer = ""
         self.pending_entries: list[Entry] = []
         self.pending_source: Location | None = None
         self.pending_destination: Location | None = None
         self.exclusion_editor: BackupExclusionEditor | None = None
         self.backup_builder: BackupBuilder | None = None
+        self.drime_service_factory = DrimeService
         self.backup_builder_input = ""
         self.profile_store = BackupProfileStore()
         self.saved_jobs: list[StoredProfileSummary] = []
@@ -92,11 +139,45 @@ class CloudHopperTUI:
         self.job_library_input_mode: Literal["import", "export"] | None = None
         self.job_library_input = ""
         self.backup_builder_path_input = False
+        self.endpoint_stage: str | None = None
+        self.endpoint_index = 0
+        self.endpoint_input_field: str | None = None
+        self.endpoint_input = ""
+        self.endpoint_target_side: Literal["left", "right"] = "left"
+        self.endpoint_remotes: list[str] = []
+        self.endpoint_remote: str | None = None
+        self.endpoint_accounts: list[RemoteAccount] = []
+        self.endpoint_account: RemoteAccount | None = None
+        self.endpoint_builder: BackupBuilder | None = None
+        self.job_builder: JobBuilder | None = None
+        self.job_builder_index = 0
+        self.job_builder_input_field: str | None = None
+        self.job_builder_input = ""
         self.backup_plan: BackupPlan | None = None
         self.backup_result: BackupResult | None = None
         self.backup_plan_loading = False
         self.backup_run_loading = False
         self.credential_resolver = CredentialResolver(config.vaultconfig_dir)
+        self.job_store = JobStore(config.paths.jobs_dir)
+        self.remote_store = RemoteAccountStore(config.paths.remotes_file)
+        self.remote_accounts: list[RemoteAccount] = []
+        self.remote_account_statuses: dict[str, str] = {}
+        self.remote_account_index = 0
+        self.selected_remote_account: RemoteAccount | None = None
+        self.account_delete_confirm = False
+        self.account_input_field: str | None = None
+        self.account_input = ""
+        self.account_flow: Literal["add", "edit"] | None = None
+        self.account_stage: str | None = None
+        self.account_storage: Literal["obfuscated", "encrypted", "environment"] = (
+            "obfuscated"
+        )
+        self.account_label = ""
+        self.account_env_name = ""
+        self.account_id = ""
+        self.account_token = ""
+        self.account_passphrase = ""
+        self.account_passphrase_confirmation = ""
         self.exclusion_loading = False
         self._exclusion_return_mode = "exclusions"
         self._control = FormattedTextControl(self._render)
@@ -132,6 +213,10 @@ class CloudHopperTUI:
         return merge_key_bindings(
             [
                 self._build_global_bindings(),
+                self._build_settings_bindings(),
+                self._build_remote_account_bindings(),
+                self._build_endpoint_bindings(),
+                self._build_job_builder_bindings(),
                 self._build_navigation_bindings(),
                 self._build_copy_key_bindings(),
                 self._build_go_mode_bindings(),
@@ -151,6 +236,764 @@ class CloudHopperTUI:
         @kb.add("q", filter=normal)
         def _quit(event) -> None:  # type: ignore[no-untyped-def]
             event.app.exit()
+
+        return kb
+
+    def _build_settings_bindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        normal = Condition(lambda: self.mode is None)
+        settings_idle = Condition(
+            lambda: self.mode == "settings" and self.settings_input_field is None
+        )
+        settings_input = Condition(
+            lambda: self.mode == "settings" and self.settings_input_field is not None
+        )
+
+        @kb.add(",", filter=normal)
+        def _open_settings(event) -> None:  # type: ignore[no-untyped-def]
+            self.mode = "settings"
+            self.settings_index = 0
+            self.status = "Machine settings. Changes are saved only when you press S."
+            event.app.invalidate()
+
+        @kb.add("up", filter=settings_idle)
+        @kb.add("k", filter=settings_idle)
+        def _settings_up(event) -> None:  # type: ignore[no-untyped-def]
+            self.settings_index = (self.settings_index - 1) % 4
+            event.app.invalidate()
+
+        @kb.add("down", filter=settings_idle)
+        @kb.add("j", filter=settings_idle)
+        def _settings_down(event) -> None:  # type: ignore[no-untyped-def]
+            self.settings_index = (self.settings_index + 1) % 4
+            event.app.invalidate()
+
+        @kb.add("enter", filter=settings_idle)
+        def _settings_edit(event) -> None:  # type: ignore[no-untyped-def]
+            self._start_settings_edit()
+            event.app.invalidate()
+
+        @kb.add("S", filter=settings_idle)
+        def _settings_save(event) -> None:  # type: ignore[no-untyped-def]
+            self._save_settings()
+            event.app.invalidate()
+
+        @kb.add("T", filter=settings_idle)
+        def _settings_test_rclone(event) -> None:  # type: ignore[no-untyped-def]
+            event.app.create_background_task(self._test_rclone_settings())
+
+        @kb.add("escape", filter=settings_idle)
+        def _settings_back(event) -> None:  # type: ignore[no-untyped-def]
+            self.mode = None
+            event.app.invalidate()
+
+        @kb.add("enter", filter=settings_input)
+        def _settings_submit(event) -> None:  # type: ignore[no-untyped-def]
+            self._submit_settings_input()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=settings_input)
+        def _settings_cancel_input(event) -> None:  # type: ignore[no-untyped-def]
+            self.settings_input_field = None
+            self.settings_input = ""
+            self.status = "Settings edit cancelled"
+            event.app.invalidate()
+
+        @kb.add("backspace", filter=settings_input)
+        def _settings_backspace(event) -> None:  # type: ignore[no-untyped-def]
+            self.settings_input = self.settings_input[:-1]
+            event.app.invalidate()
+
+        @kb.add(Keys.Any, filter=settings_input)
+        def _settings_text(event) -> None:  # type: ignore[no-untyped-def]
+            if event.data and event.data.isprintable():
+                self.settings_input += event.data
+                event.app.invalidate()
+
+        return kb
+
+    def _start_settings_edit(self) -> None:
+        fields = ("rclone-executable", "rclone-config", "vaultconfig-dir")
+        if self.settings_index == 3:
+            provision = (
+                "managed-config"
+                if self.config.rclone.provision == "ephemeral"
+                else "ephemeral"
+            )
+            self.config = replace(
+                self.config,
+                rclone=replace(self.config.rclone, provision=provision),
+            )
+            self.status = f"Default provisioning set to {provision}; press S to save"
+            return
+
+        self.settings_input_field = fields[self.settings_index]
+        if self.settings_input_field == "rclone-executable":
+            self.settings_input = self.config.rclone.executable
+        elif self.settings_input_field == "rclone-config":
+            self.settings_input = (
+                str(self.config.rclone.config_path)
+                if self.config.rclone.config_path is not None
+                else ""
+            )
+        else:
+            self.settings_input = str(self.config.paths.vaultconfig_dir)
+        self.status = "Edit setting, Enter to accept, Esc to cancel"
+
+    def _submit_settings_input(self) -> None:
+        field = self.settings_input_field
+        value = self.settings_input
+        if field is None:
+            return
+        if field == "rclone-executable":
+            value = value.strip()
+            if not value:
+                self.status = "rclone executable cannot be empty"
+                return
+            self.config = replace(
+                self.config,
+                rclone=replace(self.config.rclone, executable=value),
+            )
+        elif field == "rclone-config":
+            path = None
+            if value.strip():
+                path = Path(os.path.expandvars(os.path.expanduser(value.strip())))
+                if not path.is_absolute():
+                    path = self.config.paths.config_dir / path
+            self.config = replace(
+                self.config,
+                rclone=replace(self.config.rclone, config_path=path),
+            )
+        elif field == "vaultconfig-dir":
+            if not value.strip():
+                self.status = "VaultConfig directory cannot be empty"
+                return
+            path = Path(os.path.expandvars(os.path.expanduser(value.strip())))
+            if not path.is_absolute():
+                path = self.config.paths.config_dir / path
+            self.config = replace(
+                self.config,
+                paths=replace(self.config.paths, vaultconfig_dir=path),
+            )
+        self.settings_input_field = None
+        self.settings_input = ""
+        self._refresh_runtime_config()
+        self.status = "Settings updated in memory. Press S to save."
+
+    def _refresh_runtime_config(self) -> None:
+        self.rclone = RcloneRunner(
+            self.config.rclone_executable, self.config.rclone_config
+        )
+        self.browser = BrowserService(self.rclone)
+        self.credential_resolver = CredentialResolver(self.config.vaultconfig_dir)
+
+    def _save_settings(self) -> None:
+        try:
+            save_config(self.config)
+        except (OSError, ValueError) as exc:
+            self.status = f"Could not save settings: {exc}"
+            return
+        self.status = f"Settings saved to {self.config.config_file}"
+
+    async def _test_rclone_settings(self) -> None:
+        runner = RcloneRunner(self.config.rclone_executable, self.config.rclone_config)
+        try:
+            result = await runner.run("--version", timeout=10)
+        except (RcloneError, OSError) as exc:
+            self.status = f"rclone test failed: {exc}"
+        else:
+            if result.returncode:
+                detail = result.stderr.strip() or f"exit code {result.returncode}"
+                self.status = f"rclone test failed: {detail}"
+            else:
+                version = next(
+                    (
+                        line.strip()
+                        for line in result.stdout.splitlines()
+                        if line.strip()
+                    ),
+                    "version command succeeded",
+                )
+                self.status = f"rclone test passed: {version}"
+        self.application.invalidate()
+
+    def _render_settings(self, width: int) -> list[tuple[str, str]]:
+        fields = (
+            ("rclone executable", self.config.rclone.executable),
+            (
+                "rclone config",
+                str(self.config.rclone.config_path or "rclone default"),
+            ),
+            ("VaultConfig directory", str(self.config.paths.vaultconfig_dir)),
+            ("Default provisioning", self.config.rclone.provision),
+        )
+        lines: list[tuple[str, str]] = [
+            ("class:title", "CloudHopper Settings\n"),
+            ("", f"Config directory:\n  {self.config.paths.config_dir}\n\n"),
+        ]
+        for index, (label, current_value) in enumerate(fields):
+            value = current_value
+            if self.settings_index == index:
+                if self.settings_input_field is not None:
+                    value = self.settings_input
+                lines.append(("class:selection", f"> {label}:\n"))
+            else:
+                lines.append(("", f"  {label}:\n"))
+            lines.append(("", f"    {self._truncate(value, width - 8)}\n"))
+        if self.settings_input_field is not None:
+            lines.append(("class:dim", "\nEnter accepts the edit, Esc cancels it.\n"))
+        return lines
+
+    def _open_remote_accounts(self) -> None:
+        self.mode = "remote-accounts"
+        self.account_delete_confirm = False
+        self._load_remote_accounts()
+        if not self.remote_accounts:
+            self.status = "No remote accounts. Press A to add a Drime account."
+
+    def _load_remote_accounts(self) -> None:
+        try:
+            self.remote_accounts = self.remote_store.list()
+        except (RemoteRegistryError, OSError):
+            self.remote_accounts = []
+            self.remote_account_statuses = {}
+            self.status = "Remote account registry could not be loaded"
+            return
+        self.remote_account_statuses = {}
+        for account in self.remote_accounts:
+            try:
+                self.credential_resolver.resolve(account.credential_ref)
+            except CredentialResolutionError:
+                self.remote_account_statuses[account.id] = "credential unavailable"
+            else:
+                self.remote_account_statuses[account.id] = "credential available"
+        if self.remote_accounts:
+            self.remote_account_index %= len(self.remote_accounts)
+        else:
+            self.remote_account_index = 0
+
+    def _selected_remote_account(self) -> RemoteAccount | None:
+        if not self.remote_accounts:
+            return None
+        self.remote_account_index = min(
+            self.remote_account_index, len(self.remote_accounts) - 1
+        )
+        return self.remote_accounts[self.remote_account_index]
+
+    def _start_remote_account_add(self) -> None:
+        self.mode = "remote-account-add"
+        self.account_flow = "add"
+        self.account_stage = "label"
+        self.account_input_field = "label"
+        self.account_input = ""
+        self.account_label = ""
+        self.account_env_name = ""
+        self.account_id = ""
+        self.account_token = ""
+        self.account_passphrase = ""
+        self.account_passphrase_confirmation = ""
+        self.account_storage = "obfuscated"
+        self.status = "Enter a label for this Drime account"
+
+    def _start_remote_account_edit(self) -> None:
+        account = self._selected_remote_account()
+        if account is None:
+            self.status = "Select a remote account first"
+            return
+        self.mode = "remote-account-add"
+        self.account_flow = "edit"
+        self.account_stage = "label"
+        self.account_input_field = "label"
+        self.account_input = account.label
+        self.account_label = account.label
+        self.account_id = account.id
+        self.status = "Edit account label. Credential and account ID stay unchanged."
+
+    def _select_account_storage(
+        self, storage: Literal["obfuscated", "encrypted", "environment"]
+    ) -> None:
+        self.account_storage = storage
+        if storage == "environment":
+            self.account_stage = "environment"
+            self.account_input_field = "env-name"
+            self.status = "Enter the environment variable name, not its value"
+        else:
+            self.account_stage = "token"
+            self.account_input_field = "token"
+            self.status = "Enter the Drime API token. Input is masked."
+        self.account_input = ""
+
+    def _submit_remote_account_input(self) -> None:
+        field = self.account_input_field
+        value = self.account_input
+        if field is None:
+            return
+        if field == "test-password":
+            account = self._selected_remote_account()
+            self.account_input_field = None
+            self.account_input = ""
+            if account is not None:
+                self.status = "Testing Drime account..."
+                self.application.create_background_task(
+                    self._test_remote_account(account, vault_password=value)
+                )
+            return
+        if self.mode != "remote-account-add":
+            return
+        if field == "label":
+            label = value.strip()
+            if not label:
+                self.status = "Account label cannot be empty"
+                return
+            if self.account_flow == "edit":
+                self._save_remote_account_label(label)
+                return
+            try:
+                existing_ids = {account.id for account in self.remote_store.list()}
+            except (RemoteRegistryError, OSError):
+                self.status = "Remote account registry could not be loaded"
+                return
+            base = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "drime"
+            account_id = base
+            suffix = 2
+            while account_id in existing_ids:
+                account_id = f"{base}-{suffix}"
+                suffix += 1
+            self.account_label = label
+            self.account_id = account_id
+            self.account_input_field = None
+            self.account_input = ""
+            self.account_stage = "storage"
+            self.status = "Choose how the Drime credential is stored"
+            return
+        if field == "env-name":
+            if not value.strip():
+                self.status = "Environment variable name cannot be empty"
+                return
+            self.account_env_name = value.strip()
+            self.account_input_field = None
+            self.account_input = ""
+            self._schedule_new_account_test()
+            return
+        if field == "token":
+            if not value:
+                self.status = "Drime API token cannot be empty"
+                return
+            self.account_token = value
+            self.account_input_field = None
+            self.account_input = ""
+            if self.account_storage == "encrypted":
+                self.account_stage = "passphrase"
+                self.account_input_field = "passphrase"
+                self.status = "Enter a VaultConfig passphrase"
+            else:
+                self._schedule_new_account_test()
+            return
+        if field == "passphrase":
+            if not value:
+                self.status = "VaultConfig passphrase cannot be empty"
+                return
+            self.account_passphrase = value
+            self.account_input_field = "passphrase-confirm"
+            self.account_input = ""
+            self.account_stage = "passphrase-confirm"
+            self.status = "Confirm the VaultConfig passphrase"
+            return
+        if field == "passphrase-confirm":
+            if value != self.account_passphrase:
+                self.account_input = ""
+                self.status = "VaultConfig passphrases do not match"
+                return
+            self.account_passphrase_confirmation = value
+            self.account_input_field = None
+            self.account_input = ""
+            self._schedule_new_account_test()
+
+    def _save_remote_account_label(self, label: str) -> None:
+        account = self._selected_remote_account()
+        if account is None:
+            self.status = "Remote account no longer exists"
+            return
+        try:
+            self.remote_store.update(replace(account, label=label))
+        except Exception:  # noqa: BLE001
+            self.status = "Could not update remote account"
+            return
+        self.account_input_field = None
+        self.account_input = ""
+        self.account_flow = None
+        self.account_stage = None
+        self.mode = "remote-accounts"
+        self._load_remote_accounts()
+        self.status = f"Updated account label: {label}"
+
+    def _schedule_new_account_test(self) -> None:
+        self.account_stage = "testing"
+        self.status = "Testing Drime account..."
+        self.application.create_background_task(
+            self._test_and_save_new_remote_account()
+        )
+
+    async def _test_and_save_new_remote_account(self) -> None:
+        try:
+            credential_store = CredentialStore(self.config.vaultconfig_dir)
+            if self.account_storage == "environment":
+                reference = credential_store.create_environment_reference(
+                    self.account_env_name
+                )
+                token = self.credential_resolver.resolve(reference)
+            else:
+                token = self.account_token
+            workspace_count = await credential_store.test_drime_token(token)
+            if self.account_storage != "environment":
+                reference = credential_store.create_drime_vaultconfig(
+                    self.account_id,
+                    token,
+                    password=(
+                        self.account_passphrase
+                        if self.account_storage == "encrypted"
+                        else None
+                    ),
+                    password_confirmation=(
+                        self.account_passphrase_confirmation
+                        if self.account_storage == "encrypted"
+                        else None
+                    ),
+                )
+            account = RemoteAccount(
+                id=self.account_id,
+                label=self.account_label,
+                provider="drime",
+                credential_ref=reference,
+            )
+            self.remote_store.save(account)
+        except Exception:  # noqa: BLE001
+            self.status = (
+                "Could not add Drime account. Verify credentials and local "
+                "configuration."
+            )
+        else:
+            self._load_remote_accounts()
+            self.remote_account_index = next(
+                index
+                for index, saved in enumerate(self.remote_accounts)
+                if saved.id == account.id
+            )
+            self.status = (
+                f"Authentication OK. {workspace_count} workspaces available; "
+                f"saved {account.label}."
+            )
+        finally:
+            self._clear_remote_account_wizard()
+            self.mode = "remote-accounts"
+            self.application.invalidate()
+
+    def _clear_remote_account_wizard(self) -> None:
+        self.account_input_field = None
+        self.account_input = ""
+        self.account_flow = None
+        self.account_stage = None
+        self.account_label = ""
+        self.account_env_name = ""
+        self.account_id = ""
+        self.account_token = ""
+        self.account_passphrase = ""
+        self.account_passphrase_confirmation = ""
+
+    def _cancel_remote_account_input(self) -> None:
+        if self.mode == "remote-account-add":
+            self._clear_remote_account_wizard()
+            self.mode = "remote-accounts"
+            self.status = "Account creation cancelled"
+        else:
+            self.account_input_field = None
+            self.account_input = ""
+            self.status = "Account test cancelled"
+
+    def _test_selected_remote_account(self) -> None:
+        account = self._selected_remote_account()
+        if account is None:
+            self.status = "Select a remote account first"
+            return
+        self.status = "Testing Drime account..."
+        self.application.create_background_task(self._test_remote_account(account))
+
+    async def _test_remote_account(
+        self, account: RemoteAccount, *, vault_password: str | None = None
+    ) -> None:
+        credential_store = CredentialStore(self.config.vaultconfig_dir)
+        try:
+            workspace_count = await credential_store.test_reference(
+                account.credential_ref, vault_password=vault_password
+            )
+        except CredentialResolutionError:
+            if vault_password is None and account.credential_ref.startswith(
+                "vaultconfig:"
+            ):
+                self.account_input_field = "test-password"
+                self.account_input = ""
+                self.status = (
+                    "VaultConfig credential unavailable or locked. "
+                    "Enter its passphrase to test."
+                )
+            else:
+                self.status = (
+                    "Account test failed: credential unavailable "
+                    "or authentication failed"
+                )
+        except Exception:  # noqa: BLE001
+            self.status = (
+                "Account test failed: credential unavailable "
+                "or authentication failed"
+            )
+        else:
+            self.status = f"Authentication OK. {workspace_count} workspaces available."
+            self.remote_account_statuses[account.id] = "credential available"
+        self.application.invalidate()
+
+    def _delete_selected_remote_account(self) -> None:
+        account = self._selected_remote_account()
+        self.account_delete_confirm = False
+        if account is None:
+            return
+        try:
+            removed = self.remote_store.remove(account.id)
+        except Exception:  # noqa: BLE001
+            self.status = "Could not remove remote account"
+            return
+        self._load_remote_accounts()
+        self.status = (
+            "Removed CloudHopper account record. Stored credentials were not deleted."
+            if removed
+            else "Remote account no longer exists"
+        )
+
+    def _render_remote_accounts(self, width: int) -> list[tuple[str, str]]:
+        lines: list[tuple[str, str]] = [
+            ("class:title", "Remote Accounts\n"),
+            (
+                "class:dim",
+                "Drime account references are stored locally; secrets are not.\n\n",
+            ),
+        ]
+        if not self.remote_accounts:
+            lines.append(("", "No remote accounts configured.\n"))
+        for index, account in enumerate(self.remote_accounts):
+            marker = ">" if index == self.remote_account_index else " "
+            state = self.remote_account_statuses.get(
+                account.id, "credential unavailable"
+            )
+            line = f"{marker} {account.label}    Drime    {state}"
+            lines.append(
+                (
+                    "class:selection" if marker == ">" else "",
+                    self._truncate(line, width - 1) + "\n",
+                )
+            )
+        if self.account_delete_confirm:
+            lines.append(
+                (
+                    "class:warning",
+                    (
+                        "\nRemove account record only? VaultConfig credentials remain. "
+                        "Y confirms, Esc cancels.\n"
+                    ),
+                )
+            )
+        if self.account_input_field == "test-password":
+            mask = "********" if self.account_input else ""
+            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
+        return lines
+
+    def _render_remote_account_add(self, width: int) -> list[tuple[str, str]]:
+        label_value = (
+            self.account_input
+            if self.account_input_field == "label"
+            else self.account_label
+        )
+        lines: list[tuple[str, str]] = [
+            ("class:title", "Add Drime Account\n"),
+            ("", self._truncate(f"Account label: {label_value}", width - 1) + "\n"),
+        ]
+        if self.account_stage == "storage":
+            lines.extend(
+                [
+                    ("", "\nCredential storage:\n"),
+                    ("", "  [1] VaultConfig, obfuscated\n"),
+                    ("", "  [2] VaultConfig, passphrase encrypted\n"),
+                    ("", "  [3] Environment variable reference\n"),
+                ]
+            )
+        elif self.account_stage == "environment":
+            lines.append(("", f"\nEnvironment variable name: {self.account_input}\n"))
+        elif self.account_stage == "token":
+            mask = "********" if self.account_input or self.account_token else ""
+            lines.append(("", f"\nDrime API token: {mask}\n"))
+        elif self.account_stage == "passphrase":
+            mask = "********" if self.account_input else ""
+            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
+        elif self.account_stage == "passphrase-confirm":
+            mask = "********" if self.account_input else ""
+            lines.append(("", f"\nConfirm passphrase: {mask}\n"))
+        elif self.account_stage == "testing":
+            lines.append(("", "\nTesting account...\n"))
+            lines.append(
+                (
+                    "class:dim",
+                    "The credential is not shown or written to CloudHopper files.\n",
+                )
+            )
+        if self.account_input_field is not None and self.account_stage not in {
+            "token",
+            "passphrase",
+            "passphrase-confirm",
+        }:
+            lines.append(("class:dim", "Enter accepts the value, Esc cancels.\n"))
+        return lines
+
+    def _build_remote_account_bindings(self) -> KeyBindings:  # noqa: C901
+        kb = KeyBindings()
+        normal = Condition(lambda: self.mode is None)
+        account_idle = Condition(
+            lambda: self.mode == "remote-accounts"
+            and self.account_input_field is None
+            and not self.account_delete_confirm
+        )
+        account_input = Condition(
+            lambda: self.mode == "remote-accounts"
+            and self.account_input_field is not None
+        )
+        account_delete = Condition(
+            lambda: self.mode == "remote-accounts" and self.account_delete_confirm
+        )
+        add_input = Condition(
+            lambda: self.mode == "remote-account-add"
+            and self.account_input_field is not None
+        )
+        add_idle = Condition(
+            lambda: self.mode == "remote-account-add"
+            and self.account_input_field is None
+            and self.account_stage == "storage"
+        )
+
+        @kb.add("escape", filter=add_idle)
+        def _account_add_cancel(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_remote_account_input()
+            event.app.invalidate()
+
+        @kb.add("A", filter=normal)
+        def _open_remote_accounts(event) -> None:  # type: ignore[no-untyped-def]
+            self._open_remote_accounts()
+            event.app.invalidate()
+
+        @kb.add("up", filter=account_idle)
+        @kb.add("k", filter=account_idle)
+        def _account_up(event) -> None:  # type: ignore[no-untyped-def]
+            if self.remote_accounts:
+                self.remote_account_index = (self.remote_account_index - 1) % len(
+                    self.remote_accounts
+                )
+            event.app.invalidate()
+
+        @kb.add("down", filter=account_idle)
+        @kb.add("j", filter=account_idle)
+        def _account_down(event) -> None:  # type: ignore[no-untyped-def]
+            if self.remote_accounts:
+                self.remote_account_index = (self.remote_account_index + 1) % len(
+                    self.remote_accounts
+                )
+            event.app.invalidate()
+
+        @kb.add("A", filter=account_idle)
+        def _account_add(event) -> None:  # type: ignore[no-untyped-def]
+            self._start_remote_account_add()
+            event.app.invalidate()
+
+        @kb.add("E", filter=account_idle)
+        def _account_edit(event) -> None:  # type: ignore[no-untyped-def]
+            self._start_remote_account_edit()
+            event.app.invalidate()
+
+        @kb.add("T", filter=account_idle)
+        def _account_test(event) -> None:  # type: ignore[no-untyped-def]
+            self._test_selected_remote_account()
+            event.app.invalidate()
+
+        @kb.add("D", filter=account_idle)
+        def _account_delete(event) -> None:  # type: ignore[no-untyped-def]
+            self.account_delete_confirm = self._selected_remote_account() is not None
+            if self.account_delete_confirm:
+                self.status = (
+                    "Remove only the CloudHopper account record? Y confirms, "
+                    "Esc cancels."
+                )
+            event.app.invalidate()
+
+        @kb.add("Y", filter=account_delete)
+        def _account_delete_confirm(event) -> None:  # type: ignore[no-untyped-def]
+            self._delete_selected_remote_account()
+            event.app.invalidate()
+
+        @kb.add("n", filter=account_delete)
+        @kb.add("escape", filter=account_delete)
+        def _account_delete_cancel(event) -> None:  # type: ignore[no-untyped-def]
+            self.account_delete_confirm = False
+            self.status = "Account removal cancelled"
+            event.app.invalidate()
+
+        @kb.add("enter", filter=account_idle)
+        def _account_select(event) -> None:  # type: ignore[no-untyped-def]
+            account = self._selected_remote_account()
+            if account is not None:
+                self.selected_remote_account = account
+                self.mode = None
+                self.status = f"Selected remote account: {account.label}"
+            event.app.invalidate()
+
+        @kb.add("escape", filter=account_idle)
+        def _account_back(event) -> None:  # type: ignore[no-untyped-def]
+            self.mode = None
+            event.app.invalidate()
+
+        @kb.add("1", filter=add_idle)
+        def _account_storage_obfuscated(event) -> None:  # type: ignore[no-untyped-def]
+            self._select_account_storage("obfuscated")
+            event.app.invalidate()
+
+        @kb.add("2", filter=add_idle)
+        def _account_storage_encrypted(event) -> None:  # type: ignore[no-untyped-def]
+            self._select_account_storage("encrypted")
+            event.app.invalidate()
+
+        @kb.add("3", filter=add_idle)
+        def _account_storage_environment(event) -> None:  # type: ignore[no-untyped-def]
+            self._select_account_storage("environment")
+            event.app.invalidate()
+
+        @kb.add("enter", filter=account_input)
+        @kb.add("enter", filter=add_input)
+        def _account_input_submit(event) -> None:  # type: ignore[no-untyped-def]
+            self._submit_remote_account_input()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=account_input)
+        @kb.add("escape", filter=add_input)
+        def _account_input_cancel(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_remote_account_input()
+            event.app.invalidate()
+
+        @kb.add("backspace", filter=account_input)
+        @kb.add("backspace", filter=add_input)
+        def _account_input_backspace(event) -> None:  # type: ignore[no-untyped-def]
+            self.account_input = self.account_input[:-1]
+            event.app.invalidate()
+
+        @kb.add(Keys.Any, filter=account_input)
+        @kb.add(Keys.Any, filter=add_input)
+        def _account_input_text(event) -> None:  # type: ignore[no-untyped-def]
+            if event.data and event.data.isprintable():
+                self.account_input += event.data
+                event.app.invalidate()
 
         return kb
 
@@ -812,6 +1655,952 @@ class CloudHopperTUI:
         self.status = f"{event.phase.value}: {details}"
         self.application.invalidate()
 
+    def _start_endpoint_selection(self) -> None:
+        self.mode = "endpoint-select"
+        self.endpoint_stage = "type"
+        self.endpoint_index = 0
+        self.endpoint_input_field = None
+        self.endpoint_input = ""
+        self.endpoint_target_side = "left" if self.active_index == 0 else "right"
+        self.endpoint_remotes = []
+        self.endpoint_remote = None
+        self.endpoint_accounts = []
+        self.endpoint_account = None
+        self.endpoint_builder = None
+        self.status = (
+            f"Choose an endpoint type for the {self.endpoint_target_side} pane"
+        )
+
+    def _cancel_endpoint_selection(self) -> None:
+        self.mode = None
+        self._clear_endpoint_selection()
+        self.status = "Endpoint selection cancelled"
+
+    def _clear_endpoint_selection(self) -> None:
+        self.endpoint_stage = None
+        self.endpoint_index = 0
+        self.endpoint_input_field = None
+        self.endpoint_input = ""
+        self.endpoint_remotes = []
+        self.endpoint_remote = None
+        self.endpoint_accounts = []
+        self.endpoint_account = None
+        self.endpoint_builder = None
+
+    def _cancel_endpoint_input(self) -> None:
+        if self.endpoint_input_field == "vault-password":
+            self.endpoint_input_field = None
+            self.endpoint_input = ""
+            self.endpoint_stage = "account-list"
+            self.status = "VaultConfig unlock cancelled"
+        else:
+            self._cancel_endpoint_selection()
+
+    def _move_endpoint_selection(self, amount: int) -> None:
+        if self.endpoint_stage == "type":
+            count = 3
+        elif self.endpoint_stage == "rclone-list":
+            count = len(self.endpoint_remotes)
+        elif self.endpoint_stage == "account-list":
+            count = len(self.endpoint_accounts)
+        elif self.endpoint_stage == "workspace-list" and self.endpoint_builder:
+            count = len(self.endpoint_builder.workspace_refs)
+        elif self.endpoint_stage == "folder-list" and self.endpoint_builder:
+            count = len(self.endpoint_builder.folder_entries)
+        else:
+            count = 0
+        if count:
+            self.endpoint_index = (self.endpoint_index + amount) % count
+        else:
+            self.endpoint_index = 0
+
+    def _endpoint_enter_selected(self) -> None:
+        if self.endpoint_stage == "type":
+            if self.endpoint_index == 0:
+                pane = self.active
+                current = (
+                    pane.location.path
+                    if pane.location.kind == "local"
+                    else str(Path.cwd())
+                )
+                self.endpoint_stage = "local-path"
+                self.endpoint_input_field = "local-path"
+                self.endpoint_input = current
+                self.status = "Enter a local directory path"
+            elif self.endpoint_index == 1:
+                self.endpoint_stage = "rclone-loading"
+                self.status = "Loading configured rclone remotes..."
+                self.application.create_background_task(self._load_endpoint_remotes())
+            else:
+                try:
+                    self.endpoint_accounts = self.remote_store.list()
+                except (RemoteRegistryError, OSError):
+                    self.status = "Remote account registry could not be loaded"
+                    return
+                self.endpoint_stage = "account-list"
+                self.endpoint_index = 0
+                self.status = (
+                    "Choose a CloudHopper Drime account"
+                    if self.endpoint_accounts
+                    else "No CloudHopper accounts. Press A to add one."
+                )
+            return
+        if self.endpoint_stage == "rclone-list":
+            if self.endpoint_remotes:
+                self.endpoint_remote = self.endpoint_remotes[self.endpoint_index]
+                self.endpoint_stage = "rclone-path"
+                self.endpoint_input_field = "rclone-path"
+                self.endpoint_input = ""
+                self.status = (
+                    f"Enter a path on {self.endpoint_remote} "
+                    "(blank selects its root)"
+                )
+            return
+        if self.endpoint_stage == "account-list":
+            if not self.endpoint_accounts:
+                return
+            self.endpoint_account = self.endpoint_accounts[self.endpoint_index]
+            self.endpoint_builder = BackupBuilder(Path.cwd())
+            self.endpoint_builder.credential_ref = self.endpoint_account.credential_ref
+            self.endpoint_stage = "account-connecting"
+            self.status = "Connecting to Drime and loading workspaces..."
+            self.application.create_background_task(self._connect_endpoint_account())
+            return
+        if self.endpoint_stage == "workspace-list" and self.endpoint_builder:
+            if not self.endpoint_builder.workspace_refs:
+                return
+            self.endpoint_builder.workspace_index = self.endpoint_index
+            self.endpoint_stage = "folders-loading"
+            self.status = "Loading Drime folders..."
+            self.application.create_background_task(self._load_endpoint_folders())
+            return
+        if (
+            self.endpoint_stage == "folder-list"
+            and self.endpoint_builder
+            and self.endpoint_builder.folder_entries
+        ):
+            self.endpoint_builder.folder_index = self.endpoint_index
+            self.application.create_background_task(self._enter_endpoint_folder())
+
+    async def _load_endpoint_remotes(self) -> None:
+        try:
+            self.endpoint_remotes = await self.rclone.list_remotes()
+        except (OSError, RcloneError):
+            self.endpoint_remotes = []
+            self.endpoint_stage = "rclone-list"
+            self.status = "Could not load configured rclone remotes"
+        else:
+            self.endpoint_stage = "rclone-list"
+            self.endpoint_index = 0
+            self.status = (
+                "Choose an existing rclone remote"
+                if self.endpoint_remotes
+                else "No configured rclone remotes were found"
+            )
+        self.application.invalidate()
+
+    async def _connect_endpoint_account(
+        self, vault_password: str | None = None
+    ) -> None:
+        account = self.endpoint_account
+        builder = self.endpoint_builder
+        if account is None or builder is None:
+            self.status = "Drime account selection was lost"
+            return
+        try:
+            await builder.connect_credential(
+                self.credential_resolver,
+                self.drime_service_factory,
+                vault_password=vault_password,
+            )
+        except CredentialResolutionError:
+            if vault_password is None and account.credential_ref.startswith(
+                "vaultconfig:"
+            ):
+                self.endpoint_stage = "account-password"
+                self.endpoint_input_field = "vault-password"
+                self.endpoint_input = ""
+                self.status = "Enter the VaultConfig passphrase to unlock this account"
+            else:
+                self.endpoint_stage = "account-list"
+                self.status = (
+                    "Could not resolve or authenticate the selected Drime account"
+                )
+        except Exception:  # noqa: BLE001
+            self.endpoint_stage = "account-list"
+            self.status = "Could not resolve or authenticate the selected Drime account"
+        else:
+            self.endpoint_stage = "workspace-list"
+            self.endpoint_index = 0
+            self.status = f"Choose a workspace for {account.label}"
+        self.application.invalidate()
+
+    async def _load_endpoint_folders(self) -> None:
+        builder = self.endpoint_builder
+        if builder is None:
+            return
+        try:
+            await builder.refresh_folders()
+        except Exception:  # noqa: BLE001
+            self.endpoint_stage = "workspace-list"
+            self.status = "Could not load Drime folders"
+        else:
+            self.endpoint_stage = "folder-list"
+            self.endpoint_index = 0
+            self.status = "Browse folders, then press S to select the current folder"
+        self.application.invalidate()
+
+    async def _enter_endpoint_folder(self) -> None:
+        builder = self.endpoint_builder
+        if builder is None:
+            return
+        try:
+            await builder.enter_selected_folder()
+        except Exception:  # noqa: BLE001
+            self.status = "Could not open the selected Drime folder"
+        else:
+            self.endpoint_index = 0
+            self.status = f"Drime folder: {builder.current_folder_path or '/'}"
+        self.application.invalidate()
+
+    async def _endpoint_folder_parent(self) -> None:
+        builder = self.endpoint_builder
+        if builder is None:
+            return
+        await builder.go_parent_folder()
+        self.endpoint_index = 0
+        self.status = f"Drime folder: {builder.current_folder_path or '/'}"
+        self.application.invalidate()
+
+    def _submit_endpoint_input(self) -> None:
+        field = self.endpoint_input_field
+        value = self.endpoint_input
+        if field == "vault-password":
+            self.endpoint_input_field = None
+            self.endpoint_input = ""
+            self.endpoint_stage = "account-connecting"
+            self.status = "Unlocking Drime account..."
+            self.application.create_background_task(
+                self._connect_endpoint_account(vault_password=value)
+            )
+            return
+        if field == "local-path":
+            path = Path(
+                os.path.expandvars(os.path.expanduser(value.strip()))
+            ).absolute()
+            if not path.is_dir():
+                self.status = "Local endpoint must be an existing directory"
+                return
+            endpoint = LocalEndpoint(path)
+            location = Location.local(path)
+            pane = self._assign_selected_endpoint(endpoint, location)
+            self.application.create_background_task(self._load(pane))
+            return
+        if field == "rclone-path":
+            if self.endpoint_remote is None:
+                self.status = "Select an rclone remote first"
+                return
+            try:
+                path = normalize_destination_path(value.strip())
+                endpoint = RcloneEndpoint(self.endpoint_remote, path)
+            except ProfileValidationError:
+                self.status = "Rclone endpoint path is invalid"
+                return
+            location = Location.remote_path(endpoint.remote, endpoint.path)
+            pane = self._assign_selected_endpoint(endpoint, location)
+            self.application.create_background_task(self._load(pane))
+
+    def _assign_selected_endpoint(
+        self,
+        endpoint: JobEndpoint,
+        location: Location,
+        *,
+        rclone_env: Mapping[str, str] | None = None,
+    ) -> PaneState:
+        pane = self.left if self.endpoint_target_side == "left" else self.right
+        self._set_pane_endpoint(pane, endpoint, location, rclone_env=rclone_env)
+        side = self.endpoint_target_side
+        self.mode = None
+        self._clear_endpoint_selection()
+        self.status = f"Set {side} pane endpoint to {location.display}"
+        return pane
+
+    async def _finish_drime_endpoint(self) -> None:
+        account = self.endpoint_account
+        builder = self.endpoint_builder
+        workspace = builder.workspace if builder is not None else None
+        token = builder.resolved_token if builder is not None else None
+        if account is None or builder is None or workspace is None or token is None:
+            self.status = "Drime endpoint is incomplete"
+            self.application.invalidate()
+            return
+        path = builder.current_folder_path
+        destination = DrimeDestination(
+            account.credential_ref, workspace.id, workspace.name, path
+        )
+        profile = BackupProfile(
+            schema_version=1,
+            profile_id=account.id,
+            name=account.label,
+            source=LocalSource(Path.cwd()),
+            destination=destination,
+            filters=FilterSpec(),
+            comparison=ComparisonSpec(),
+            rclone=RcloneSpec(
+                provision=account.provision or self.config.rclone.provision
+            ),
+        )
+        self.endpoint_stage = "provisioning"
+        self.status = "Preparing Drime endpoint..."
+        self.application.invalidate()
+        try:
+            provisioned = await RcloneRemoteProvisioner(self.rclone).provision(
+                profile, token
+            )
+        except Exception:  # noqa: BLE001
+            self.endpoint_stage = "folder-list"
+            self.status = "Could not prepare the Drime endpoint"
+            self.application.invalidate()
+            return
+        endpoint = DrimeEndpoint(
+            account_id=account.id,
+            workspace_id=workspace.id,
+            workspace_name=workspace.name,
+            path=path,
+        )
+        location = Location.remote_path(provisioned.name, path)
+        warning = f" {provisioned.warning}" if provisioned.warning else ""
+        pane = self._assign_selected_endpoint(
+            endpoint, location, rclone_env=provisioned.extra_env
+        )
+        await self._load(pane)
+        self.status = f"Set {self.endpoint_target_side} Drime endpoint.{warning}"
+
+    def _render_endpoint_select(self, width: int) -> list[tuple[str, str]]:
+        lines: list[tuple[str, str]] = [
+            ("class:title", f"Configure {self.endpoint_target_side} Endpoint\n")
+        ]
+        if self.endpoint_stage == "type":
+            choices = (
+                "Local filesystem",
+                "Existing rclone remote",
+                "CloudHopper Drime account",
+            )
+            lines.append(("", "Select endpoint type:\n"))
+            for index, choice in enumerate(choices):
+                marker = ">" if index == self.endpoint_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {choice}\n"))
+        elif self.endpoint_stage == "local-path":
+            lines.append(("", "\nLocal directory path:\n"))
+            lines.append(("", f"  {self._truncate(self.endpoint_input, width - 4)}\n"))
+        elif self.endpoint_stage == "rclone-loading":
+            lines.append(("", "\nLoading configured rclone remotes...\n"))
+        elif self.endpoint_stage == "rclone-list":
+            lines.append(("", "\nExisting rclone remotes:\n"))
+            for index, remote in enumerate(self.endpoint_remotes):
+                marker = ">" if index == self.endpoint_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {remote}:\n"))
+        elif self.endpoint_stage == "rclone-path":
+            lines.append(("", f"\nrclone path on {self.endpoint_remote}:\n"))
+            lines.append(("", f"  {self._truncate(self.endpoint_input, width - 4)}\n"))
+        elif self.endpoint_stage == "account-list":
+            lines.append(("", "\nCloudHopper Drime accounts:\n"))
+            for index, account in enumerate(self.endpoint_accounts):
+                marker = ">" if index == self.endpoint_index else " "
+                state = self.remote_account_statuses.get(
+                    account.id, "credential status unknown"
+                )
+                style = "class:selection" if marker == ">" else ""
+                text = f"{marker} {account.label}    {state}"
+                lines.append((style, self._truncate(text, width - 1) + "\n"))
+        elif self.endpoint_stage == "account-connecting":
+            lines.append(("", "\nConnecting to Drime and loading workspaces...\n"))
+        elif self.endpoint_stage == "account-password":
+            mask = "********" if self.endpoint_input else ""
+            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
+        elif self.endpoint_stage == "workspace-list":
+            builder = self.endpoint_builder
+            workspaces = builder.workspace_refs if builder is not None else []
+            lines.append(("", "\nDrime workspaces:\n"))
+            for index, workspace in enumerate(workspaces):
+                marker = ">" if index == self.endpoint_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append(
+                    (style, f"{marker} {workspace.name} (id={workspace.id})\n")
+                )
+        elif self.endpoint_stage == "folders-loading":
+            lines.append(("", "\nLoading Drime folders...\n"))
+        elif self.endpoint_stage == "folder-list":
+            builder = self.endpoint_builder
+            path = builder.current_folder_path if builder is not None else ""
+            lines.append(("", f"\nCurrent folder: /{path}\n"))
+            lines.append(
+                (
+                    "class:dim",
+                    "S selects this folder. Enter opens a child folder.\n",
+                )
+            )
+            folders = builder.folder_entries if builder is not None else []
+            if not folders:
+                lines.append(("", "No child folders.\n"))
+            for index, folder in enumerate(folders):
+                marker = ">" if index == self.endpoint_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {folder.name}/\n"))
+        elif self.endpoint_stage == "provisioning":
+            lines.append(("", "\nPreparing Drime endpoint...\n"))
+        return lines
+
+    def _build_endpoint_bindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        normal = Condition(lambda: self.mode is None)
+        endpoint_idle = Condition(
+            lambda: self.mode == "endpoint-select"
+            and self.endpoint_input_field is None
+            and self.endpoint_stage
+            not in {
+                "rclone-loading",
+                "account-connecting",
+                "folders-loading",
+                "provisioning",
+            }
+        )
+        endpoint_selection = Condition(
+            lambda: self.mode == "endpoint-select"
+            and self.endpoint_input_field is None
+            and self.endpoint_stage
+            in {"type", "rclone-list", "account-list", "workspace-list", "folder-list"}
+        )
+        endpoint_folder = Condition(
+            lambda: self.mode == "endpoint-select"
+            and self.endpoint_input_field is None
+            and self.endpoint_stage == "folder-list"
+        )
+        endpoint_input = Condition(
+            lambda: self.mode == "endpoint-select"
+            and self.endpoint_input_field is not None
+        )
+
+        @kb.add("E", filter=normal)
+        def _configure_endpoint(event) -> None:  # type: ignore[no-untyped-def]
+            self._start_endpoint_selection()
+            event.app.invalidate()
+
+        @kb.add("up", filter=endpoint_selection)
+        @kb.add("k", filter=endpoint_selection)
+        def _endpoint_up(event) -> None:  # type: ignore[no-untyped-def]
+            self._move_endpoint_selection(-1)
+            event.app.invalidate()
+
+        @kb.add("down", filter=endpoint_selection)
+        @kb.add("j", filter=endpoint_selection)
+        def _endpoint_down(event) -> None:  # type: ignore[no-untyped-def]
+            self._move_endpoint_selection(1)
+            event.app.invalidate()
+
+        @kb.add("enter", filter=endpoint_selection)
+        def _endpoint_enter(event) -> None:  # type: ignore[no-untyped-def]
+            self._endpoint_enter_selected()
+            event.app.invalidate()
+
+        @kb.add("s", filter=endpoint_folder)
+        def _endpoint_select_folder(event) -> None:  # type: ignore[no-untyped-def]
+            event.app.create_background_task(self._finish_drime_endpoint())
+
+        @kb.add("h", filter=endpoint_folder)
+        @kb.add("backspace", filter=endpoint_folder)
+        def _endpoint_parent_folder(event) -> None:  # type: ignore[no-untyped-def]
+            event.app.create_background_task(self._endpoint_folder_parent())
+
+        @kb.add("escape", filter=endpoint_idle)
+        def _endpoint_cancel(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_endpoint_selection()
+            event.app.invalidate()
+
+        @kb.add("enter", filter=endpoint_input)
+        def _endpoint_submit(event) -> None:  # type: ignore[no-untyped-def]
+            self._submit_endpoint_input()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=endpoint_input)
+        def _endpoint_cancel_input(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_endpoint_input()
+            event.app.invalidate()
+
+        @kb.add("backspace", filter=endpoint_input)
+        def _endpoint_backspace(event) -> None:  # type: ignore[no-untyped-def]
+            self.endpoint_input = self.endpoint_input[:-1]
+            event.app.invalidate()
+
+        @kb.add(Keys.Any, filter=endpoint_input)
+        def _endpoint_text(event) -> None:  # type: ignore[no-untyped-def]
+            if event.data and event.data.isprintable():
+                self.endpoint_input += event.data
+                event.app.invalidate()
+
+        return kb
+
+    def _start_job_builder(self) -> None:
+        self._sync_pane_endpoint(self.left)
+        self._sync_pane_endpoint(self.right)
+        if isinstance(self.left.endpoint, UnboundLegacyDrimeEndpoint) or isinstance(
+            self.right.endpoint, UnboundLegacyDrimeEndpoint
+        ):
+            self.status = "Rebind legacy Drime endpoints before creating a job"
+            return
+        if self.left.endpoint is None or self.right.endpoint is None:
+            self.status = "Both panes need a configured endpoint"
+            return
+        self.job_builder = JobBuilder(self.left.endpoint, self.right.endpoint)
+        self.job_builder_index = 0
+        self.job_builder_input_field = "name"
+        self.job_builder_input = ""
+        self.mode = "job-builder"
+        self.status = "Name the portable job"
+
+    def _job_builder_source_is_local(self) -> bool:
+        return self.job_builder is not None and isinstance(
+            self.job_builder.source_endpoint, LocalEndpoint
+        )
+
+    def _move_job_builder_selection(self, amount: int) -> None:
+        builder = self.job_builder
+        if builder is None:
+            return
+        if builder.stage in {JobBuilderStage.OPERATION, JobBuilderStage.DIRECTION}:
+            count = 2
+        elif builder.stage is JobBuilderStage.EXCLUSIONS:
+            count = len(builder.exclude_rules)
+        elif builder.stage is JobBuilderStage.OPTIONS:
+            count = 5
+        else:
+            count = 0
+        self.job_builder_index = (
+            (self.job_builder_index + amount) % count if count else 0
+        )
+
+    def _job_builder_enter_selected(self) -> None:
+        builder = self.job_builder
+        if builder is None:
+            return
+        if builder.stage is JobBuilderStage.OPERATION:
+            builder.set_mode(("copy", "sync")[self.job_builder_index])
+            builder.stage = JobBuilderStage.DIRECTION
+            self.job_builder_index = 0
+            self.status = "Choose the direction"
+        elif builder.stage is JobBuilderStage.DIRECTION:
+            builder.set_direction(
+                ("left-to-right", "right-to-left")[self.job_builder_index]
+            )
+            builder.stage = JobBuilderStage.EXCLUSIONS
+            self.job_builder_index = 0
+            self.status = (
+                "Configure source exclusions"
+                if self._job_builder_source_is_local()
+                else "Add exclusion patterns for the remote source, or continue"
+            )
+        elif builder.stage is JobBuilderStage.EXCLUSIONS:
+            if self._job_builder_source_is_local():
+                self._open_job_builder_exclusions()
+            else:
+                self._job_builder_continue()
+        elif builder.stage is JobBuilderStage.OPTIONS:
+            if self.job_builder_index == 0:
+                builder.toggle_create_destination()
+            elif self.job_builder_index == 1:
+                builder.toggle_verification()
+            elif self.job_builder_index == 2:
+                builder.toggle_preserve_mtime()
+            else:
+                field = "transfers" if self.job_builder_index == 3 else "checkers"
+                current = getattr(builder, field)
+                self.job_builder_input_field = field
+                self.job_builder_input = str(current) if current is not None else ""
+                self.status = f"Set rclone {field}, blank clears the override"
+
+    def _job_builder_continue(self) -> None:
+        builder = self.job_builder
+        if builder is None:
+            return
+        if builder.stage is JobBuilderStage.EXCLUSIONS:
+            builder.stage = JobBuilderStage.OPTIONS
+            self.job_builder_index = 0
+            self.status = "Review transfer options"
+        elif builder.stage is JobBuilderStage.OPTIONS:
+            builder.stage = JobBuilderStage.REVIEW
+            self.job_builder_index = 0
+            self.status = "Review the portable job, then press S to save"
+
+    def _submit_job_builder_input(self) -> None:
+        builder = self.job_builder
+        field = self.job_builder_input_field
+        value = self.job_builder_input
+        if builder is None or field is None:
+            return
+        if field == "name":
+            name = value.strip()
+            if not name:
+                self.status = "Job name cannot be empty"
+                return
+            builder.name = name
+            builder.stage = JobBuilderStage.OPERATION
+            self.job_builder_index = 0
+            self.job_builder_input_field = None
+            self.job_builder_input = ""
+            self.status = "Choose copy or sync"
+            return
+        if field == "exclude":
+            pattern = value.strip()
+            if not pattern or "\n" in pattern or "\r" in pattern or "\x00" in pattern:
+                self.status = "Enter a single-line exclusion pattern"
+                return
+            builder.exclude_rules.append(pattern)
+            self.job_builder_index = len(builder.exclude_rules) - 1
+            self.status = f"Added exclusion pattern: {pattern}"
+        else:
+            try:
+                tuning_value = int(value) if value.strip() else None
+                if field == "transfers":
+                    builder.set_tuning(
+                        transfers=tuning_value, checkers=builder.checkers
+                    )
+                else:
+                    builder.set_tuning(
+                        transfers=builder.transfers, checkers=tuning_value
+                    )
+            except (ValueError, ProfileValidationError):
+                self.status = "Rclone tuning must be a positive integer or blank"
+                return
+            self.status = f"Updated rclone {field}"
+        self.job_builder_input_field = None
+        self.job_builder_input = ""
+
+    def _remove_job_builder_exclusion(self) -> None:
+        builder = self.job_builder
+        if builder is None or not builder.exclude_rules:
+            return
+        removed = builder.exclude_rules.pop(self.job_builder_index)
+        self.job_builder_index = min(
+            self.job_builder_index, max(0, len(builder.exclude_rules) - 1)
+        )
+        self.status = f"Removed exclusion pattern: {removed}"
+
+    def _open_job_builder_exclusions(self) -> None:
+        builder = self.job_builder
+        if builder is None or not self._job_builder_source_is_local():
+            self.status = "Visual exclusions require a local source endpoint"
+            return
+        source = builder.source_endpoint
+        assert isinstance(source, LocalEndpoint)
+        self.mode = "exclusions"
+        self._exclusion_return_mode = "job-builder"
+        self.exclusion_loading = True
+        self.status = "Scanning the local job source for visual exclusion editing"
+        self.application.create_background_task(
+            self._load_job_builder_exclusions(source.path)
+        )
+
+    async def _load_job_builder_exclusions(self, source: Path) -> None:
+        builder = self.job_builder
+        try:
+            editor = await asyncio.to_thread(
+                BackupExclusionEditor,
+                source,
+                tuple(builder.exclude_rules) if builder is not None else (),
+            )
+        except SourceScanError as exc:
+            self.mode = "job-builder"
+            self.status = f"Could not scan local job source: {exc}"
+        else:
+            self.exclusion_editor = editor
+            self.status = "Edit source exclusions, then press Enter or Esc to continue"
+        finally:
+            self.exclusion_loading = False
+            self.application.invalidate()
+
+    def _finish_job_builder_exclusions(self) -> None:
+        builder = self.job_builder
+        if builder is None or self.exclusion_editor is None:
+            return
+        builder.exclude_rules = list(self.exclusion_editor.rules)
+        builder.stage = JobBuilderStage.OPTIONS
+        self.job_builder_index = 0
+        self.mode = "job-builder"
+        self.status = "Exclusions retained. Review transfer options."
+
+    def _cancel_job_builder(self) -> None:
+        self.job_builder = None
+        self.job_builder_input_field = None
+        self.job_builder_input = ""
+        self.mode = None
+        self.status = "Job creation cancelled"
+
+    def _save_job_builder(self) -> None:
+        builder = self.job_builder
+        if builder is None:
+            return
+        try:
+            profile = builder.build_profile()
+            path = self.job_store.save(profile)
+        except FileExistsError:
+            self.status = "A job with this file name already exists"
+            return
+        except (OSError, ProfileValidationError):
+            self.status = "Could not save the portable job"
+            return
+        self.job_builder = None
+        self.job_builder_input_field = None
+        self.job_builder_input = ""
+        self.mode = None
+        self.status = f"Saved job {profile.name} to {path}"
+
+    def _format_job_endpoint(self, endpoint: JobEndpoint) -> str:
+        if isinstance(endpoint, LocalEndpoint):
+            return f"Local: {endpoint.path}"
+        if isinstance(endpoint, RcloneEndpoint):
+            return f"Rclone: {endpoint.remote}:{endpoint.path}"
+        if isinstance(endpoint, DrimeEndpoint):
+            account = self.remote_store.get(endpoint.account_id)
+            account_label = (
+                account.label if account is not None else endpoint.account_id
+            )
+            workspace = endpoint.workspace_name or str(endpoint.workspace_id)
+            return f"Drime: {account_label} / {workspace} /{endpoint.path}"
+        if isinstance(endpoint, UnboundLegacyDrimeEndpoint):
+            return "Legacy Drime endpoint, account rebind required"
+        return "Unsupported endpoint"
+
+    def _render_job_builder(self, width: int) -> list[tuple[str, str]]:
+        builder = self.job_builder
+        if builder is None:
+            return [("class:dim", "No job is being edited.\n")]
+        left = self._format_job_endpoint(builder.left)
+        right = self._format_job_endpoint(builder.right)
+        lines: list[tuple[str, str]] = [
+            ("class:title", f"Create Job, {builder.stage.value}\n"),
+            ("", f"Left:  {self._truncate(left, width - 8)}\n"),
+            ("", f"Right: {self._truncate(right, width - 8)}\n"),
+        ]
+        if builder.stage is JobBuilderStage.NAME:
+            name = (
+                self.job_builder_input
+                if self.job_builder_input_field == "name"
+                else builder.name
+            )
+            lines.append(("", f"\nName: {self._truncate(name, width - 8)}\n"))
+        elif builder.stage is JobBuilderStage.OPERATION:
+            lines.append(("", f"\nName: {builder.name}\nOperation:\n"))
+            for index, mode in enumerate(("copy", "sync")):
+                marker = ">" if index == self.job_builder_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {mode.title()}\n"))
+        elif builder.stage is JobBuilderStage.DIRECTION:
+            lines.append(("", "\nOperation:\n"))
+            for index, direction in enumerate(("left-to-right", "right-to-left")):
+                marker = ">" if index == self.job_builder_index else " "
+                text = (
+                    "Left -> Right" if direction == "left-to-right" else "Right -> Left"
+                )
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {text}\n"))
+        elif builder.stage is JobBuilderStage.EXCLUSIONS:
+            lines.append(("", "\nSource exclusions:\n"))
+            if self._job_builder_source_is_local():
+                lines.append(
+                    ("class:dim", "Enter opens visual editing. S skips exclusions.\n")
+                )
+            else:
+                lines.append(
+                    ("class:dim", "Remote source. Use a to add or d to remove.\n")
+                )
+            if self.job_builder_input_field == "exclude":
+                lines.append(("", f"Pattern: {self.job_builder_input}\n"))
+            if not builder.exclude_rules:
+                lines.append(("", "No exclusion patterns.\n"))
+            for index, pattern in enumerate(builder.exclude_rules):
+                marker = ">" if index == self.job_builder_index else " "
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {pattern}\n"))
+        elif builder.stage is JobBuilderStage.OPTIONS:
+            options = (
+                (
+                    "Create destination",
+                    ("enabled" if builder.operation.create_destination else "disabled"),
+                ),
+                (
+                    "Verify after transfer",
+                    "enabled"
+                    if builder.comparison.verify_after_transfer
+                    else "disabled",
+                ),
+                (
+                    "Preserve modification time",
+                    ("enabled" if builder.comparison.preserve_mtime else "disabled"),
+                ),
+                ("Rclone transfers", str(builder.transfers or "default")),
+                ("Rclone checkers", str(builder.checkers or "default")),
+            )
+            lines.append(("", "\nTransfer options:\n"))
+            for index, (label, value) in enumerate(options):
+                marker = ">" if index == self.job_builder_index else " "
+                if index >= 3 and self.job_builder_input_field == (
+                    "transfers" if index == 3 else "checkers"
+                ):
+                    value = self.job_builder_input
+                style = "class:selection" if marker == ">" else ""
+                lines.append((style, f"{marker} {label}: {value}\n"))
+        elif builder.stage is JobBuilderStage.REVIEW:
+            lines.extend(
+                [
+                    ("", f"\nName: {builder.name}\n"),
+                    ("", f"Operation: {builder.operation.mode}\n"),
+                    (
+                        "",
+                        "Direction: Left -> Right\n"
+                        if builder.operation.direction == "left-to-right"
+                        else "Direction: Right -> Left\n",
+                    ),
+                    (
+                        "",
+                        f"Create destination: {builder.operation.create_destination}\n",
+                    ),
+                    ("", f"Exclusions: {len(builder.exclude_rules)} pattern(s)\n"),
+                    (
+                        "",
+                        "Verification: enabled\n"
+                        if builder.comparison.verify_after_transfer
+                        else "Verification: disabled\n",
+                    ),
+                    (
+                        "",
+                        "Preserve modification time: enabled\n"
+                        if builder.comparison.preserve_mtime
+                        else "Preserve modification time: disabled\n",
+                    ),
+                    ("", f"Rclone transfers: {builder.transfers or 'default'}\n"),
+                    ("", f"Rclone checkers: {builder.checkers or 'default'}\n"),
+                ]
+            )
+            lines.extend(("", f"  {rule}\n") for rule in builder.exclude_rules)
+        return lines
+
+    def _build_job_builder_bindings(self) -> KeyBindings:
+        kb = KeyBindings()
+        normal = Condition(lambda: self.mode is None)
+        job_idle = Condition(
+            lambda: self.mode == "job-builder" and self.job_builder_input_field is None
+        )
+        job_selection = Condition(
+            lambda: self.mode == "job-builder"
+            and self.job_builder_input_field is None
+            and self.job_builder is not None
+            and self.job_builder.stage
+            in {
+                JobBuilderStage.OPERATION,
+                JobBuilderStage.DIRECTION,
+                JobBuilderStage.EXCLUSIONS,
+                JobBuilderStage.OPTIONS,
+            }
+        )
+        job_manual_exclusions = Condition(
+            lambda: self.mode == "job-builder"
+            and self.job_builder_input_field is None
+            and self.job_builder is not None
+            and self.job_builder.stage is JobBuilderStage.EXCLUSIONS
+            and not self._job_builder_source_is_local()
+        )
+        job_continue = Condition(
+            lambda: job_idle()
+            and self.job_builder is not None
+            and self.job_builder.stage
+            in {JobBuilderStage.EXCLUSIONS, JobBuilderStage.OPTIONS}
+        )
+        job_review = Condition(
+            lambda: job_idle()
+            and self.job_builder is not None
+            and self.job_builder.stage is JobBuilderStage.REVIEW
+        )
+        job_input = Condition(
+            lambda: self.mode == "job-builder"
+            and self.job_builder_input_field is not None
+        )
+
+        @kb.add("C", filter=normal)
+        def _create_job_from_panes(event) -> None:  # type: ignore[no-untyped-def]
+            self._start_job_builder()
+            event.app.invalidate()
+
+        @kb.add("up", filter=job_selection)
+        @kb.add("k", filter=job_selection)
+        def _job_builder_up(event) -> None:  # type: ignore[no-untyped-def]
+            self._move_job_builder_selection(-1)
+            event.app.invalidate()
+
+        @kb.add("down", filter=job_selection)
+        @kb.add("j", filter=job_selection)
+        def _job_builder_down(event) -> None:  # type: ignore[no-untyped-def]
+            self._move_job_builder_selection(1)
+            event.app.invalidate()
+
+        @kb.add("enter", filter=job_idle)
+        def _job_builder_enter(event) -> None:  # type: ignore[no-untyped-def]
+            self._job_builder_enter_selected()
+            event.app.invalidate()
+
+        @kb.add("s", filter=job_continue)
+        def _job_builder_continue(event) -> None:  # type: ignore[no-untyped-def]
+            self._job_builder_continue()
+            event.app.invalidate()
+
+        @kb.add("a", filter=job_manual_exclusions)
+        def _job_builder_add_exclusion(event) -> None:  # type: ignore[no-untyped-def]
+            self.job_builder_input_field = "exclude"
+            self.job_builder_input = ""
+            self.status = "Enter an exclusion pattern"
+            event.app.invalidate()
+
+        @kb.add("d", filter=job_manual_exclusions)
+        def _job_builder_remove_exclusion(event) -> None:  # type: ignore[no-untyped-def]
+            self._remove_job_builder_exclusion()
+            event.app.invalidate()
+
+        @kb.add("S", filter=job_review)
+        def _job_builder_save(event) -> None:  # type: ignore[no-untyped-def]
+            self._save_job_builder()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=job_idle)
+        def _job_builder_cancel(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_job_builder()
+            event.app.invalidate()
+
+        @kb.add("enter", filter=job_input)
+        def _job_builder_submit(event) -> None:  # type: ignore[no-untyped-def]
+            self._submit_job_builder_input()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=job_input)
+        def _job_builder_cancel_input(event) -> None:  # type: ignore[no-untyped-def]
+            self.job_builder_input_field = None
+            self.job_builder_input = ""
+            self.status = "Job field edit cancelled"
+            event.app.invalidate()
+
+        @kb.add("backspace", filter=job_input)
+        def _job_builder_backspace(event) -> None:  # type: ignore[no-untyped-def]
+            self.job_builder_input = self.job_builder_input[:-1]
+            event.app.invalidate()
+
+        @kb.add(Keys.Any, filter=job_input)
+        def _job_builder_text(event) -> None:  # type: ignore[no-untyped-def]
+            if event.data and event.data.isprintable():
+                self.job_builder_input += event.data
+                event.app.invalidate()
+
+        return kb
+
     def _build_navigation_bindings(self) -> KeyBindings:
         kb = KeyBindings()
         normal = Condition(lambda: self.mode is None)
@@ -841,6 +2630,7 @@ class CloudHopperTUI:
             entry = self.active.current
             if entry is not None and entry.is_dir:
                 self.active.location = self.active.location.child(entry.name)
+                self._sync_pane_endpoint(self.active)
                 self.active.cursor = 0
                 self.active.marked.clear()
                 event.app.create_background_task(self._load(self.active))
@@ -849,6 +2639,7 @@ class CloudHopperTUI:
         @kb.add("h", filter=normal)
         def _parent(event) -> None:  # type: ignore[no-untyped-def]
             self.active.location = self.active.location.parent()
+            self._sync_pane_endpoint(self.active)
             self.active.cursor = 0
             self.active.marked.clear()
             event.app.create_background_task(self._load(self.active))
@@ -928,6 +2719,7 @@ class CloudHopperTUI:
                 event.app.invalidate()
                 return
             self.active.location = location
+            self._sync_pane_endpoint(self.active)
             self.active.cursor = 0
             self.active.marked.clear()
             self.mode = None
@@ -1075,6 +2867,7 @@ class CloudHopperTUI:
             "enter",
             filter=Condition(
                 lambda: tree()
+                and self.job_builder is None
                 and self.backup_builder is not None
                 and self.backup_builder.stage is BackupBuilderStage.EXCLUSIONS
             ),
@@ -1087,17 +2880,38 @@ class CloudHopperTUI:
                 self.status = f"Backup builder: {builder.stage.value}"
             event.app.invalidate()
 
+        @kb.add(
+            "enter",
+            filter=Condition(
+                lambda: tree()
+                and self.job_builder is not None
+                and self.job_builder.stage is JobBuilderStage.EXCLUSIONS
+            ),
+        )
+        def _finish_job_builder_exclusions(event) -> None:  # type: ignore[no-untyped-def]
+            self._finish_job_builder_exclusions()
+            event.app.invalidate()
+
         @kb.add("escape", filter=tree)
         def _close_exclusion_editor(event) -> None:  # type: ignore[no-untyped-def]
             builder = self.backup_builder
-            if (
+            if self.exclusion_loading:
+                self.status = "Wait for the local source scan to finish"
+            elif (
                 builder is not None
+                and self.job_builder is None
                 and builder.stage is BackupBuilderStage.EXCLUSIONS
                 and self.exclusion_editor is not None
             ):
                 builder.exclude_rules = tuple(self.exclusion_editor.rules)
                 self.mode = "backup-builder"
                 self.status = "Exclusions retained in the backup builder"
+            elif (
+                self.job_builder is not None
+                and self.job_builder.stage is JobBuilderStage.EXCLUSIONS
+                and self.exclusion_editor is not None
+            ):
+                self._finish_job_builder_exclusions()
             else:
                 self.mode = None
                 self.status = "Temporary exclusion rules retained for this session only"
@@ -1224,12 +3038,51 @@ class CloudHopperTUI:
         except (OSError, RcloneError):
             self.known_remotes = set()
 
+    def _sync_pane_endpoint(self, pane: PaneState) -> None:
+        endpoint = pane.endpoint
+        if isinstance(endpoint, LocalEndpoint):
+            pane.endpoint = replace(endpoint, path=Path(pane.location.path))
+        elif isinstance(endpoint, RcloneEndpoint):
+            pane.endpoint = replace(
+                endpoint,
+                remote=pane.location.remote or endpoint.remote,
+                path=pane.location.path,
+            )
+        elif isinstance(endpoint, DrimeEndpoint):
+            pane.endpoint = replace(endpoint, path=pane.location.path)
+        elif isinstance(endpoint, UnboundLegacyDrimeEndpoint):
+            return
+        elif pane.location.kind == "local":
+            pane.endpoint = LocalEndpoint(Path(pane.location.path))
+        else:
+            pane.endpoint = RcloneEndpoint(
+                remote=pane.location.remote or "", path=pane.location.path
+            )
+
+    def _set_pane_endpoint(
+        self,
+        pane: PaneState,
+        endpoint: JobEndpoint,
+        location: Location,
+        *,
+        rclone_env: Mapping[str, str] | None = None,
+    ) -> None:
+        pane.endpoint = endpoint
+        pane.location = location
+        pane.rclone_env = rclone_env
+        pane.entries = []
+        pane.cursor = 0
+        pane.marked.clear()
+        pane.error = None
+
     async def _load(self, pane: PaneState) -> None:
         pane.loading = True
         pane.error = None
         self.application.invalidate()
         try:
-            pane.entries = await self.browser.list_entries(pane.location)
+            pane.entries = await self.browser.list_entries(
+                pane.location, extra_env=pane.rclone_env
+            )
             pane.cursor = min(pane.cursor, max(0, len(pane.entries) - 1))
             pane.marked.intersection_update(entry.name for entry in pane.entries)
             self.status = (
@@ -1284,17 +3137,25 @@ class CloudHopperTUI:
         self.status = text[-180:]
         self.application.invalidate()
 
-    def _render(self) -> FormattedText:
+    def _render(self) -> FormattedText:  # noqa: C901
         width = shutil.get_terminal_size((100, 24)).columns
         narrow = width < 90
         fragments: list[tuple[str, str]] = []
         fragments.append(("class:title", f" CloudHopper {__version__}  "))
-        if self.mode in {"backup-builder", "job-library"} and narrow:
+        if narrow and self.mode in {
+            "job-builder",
+            "backup-builder",
+            "job-library",
+            "settings",
+            "remote-accounts",
+            "remote-account-add",
+            "endpoint-select",
+        }:
             fragments.append(("", "\n"))
         if self.mode == "exclusions":
             key_help = (
                 "j/k move | x toggle exact | E rules | f extension | "
-                "b basename | a advanced | Esc back\n"
+                "b basename | a advanced | Enter done | Esc back\n"
             )
         elif self.mode == "job-library":
             key_help = (
@@ -1328,15 +3189,77 @@ class CloudHopperTUI:
                 )
         elif self.mode == "exclusion-advanced":
             key_help = "Enter add rule | Esc cancel\n"
+        elif self.mode == "job-builder":
+            builder = self.job_builder
+            if self.job_builder_input_field is not None:
+                key_help = "Enter accept | Esc cancel field\n"
+            elif builder is not None and builder.stage is JobBuilderStage.REVIEW:
+                key_help = "S save job | Esc cancel\n"
+            elif builder is not None and builder.stage is JobBuilderStage.EXCLUSIONS:
+                if self._job_builder_source_is_local():
+                    key_help = (
+                        "j/k select | Enter visual editor | S continue | Esc cancel\n"
+                    )
+                else:
+                    key_help = (
+                        "j/k select | Enter continue | a add | d remove | "
+                        "S continue | Esc cancel\n"
+                    )
+            elif builder is not None and builder.stage is JobBuilderStage.OPTIONS:
+                key_help = "j/k select | Enter toggle/edit | S review | Esc cancel\n"
+            else:
+                key_help = "j/k select | Enter continue | Esc cancel\n"
+        elif self.mode == "endpoint-select":
+            key_help = (
+                "j/k select | Enter open | S select folder | Enter accept | Esc back\n"
+            )
+        elif self.mode == "remote-accounts":
+            key_help = (
+                "j/k select | A add | E edit | T test | D remove | "
+                "Enter select | Esc back\n"
+            )
+        elif self.mode == "remote-account-add":
+            key_help = "Enter continue | 1/2/3 storage choice | Esc cancel\n"
+        elif self.mode == "settings":
+            key_help = (
+                "j/k select | Enter edit/toggle | S save | T test rclone | "
+                "Esc back\n"
+            )
         else:
             key_help = (
-                "Tab panes | g go | Space mark | c/F5 copy | B backup job | J jobs | "
+                "Tab panes | g go | Space mark | c/F5 copy | B backup job | "
+                "C create job | J jobs | A accounts | E endpoint | , settings | "
                 "e exclusions | ? help | q quit\n"
             )
         fragments.append(("", key_help))
         fragments.append(("", "─" * max(20, width - 1) + "\n"))
+        if self.mode == "endpoint-select":
+            fragments.extend(self._render_endpoint_select(width))
+            fragments.append(("", "─" * max(20, width - 1) + "\n"))
+            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
+            return FormattedText(fragments)
+        if self.mode == "remote-accounts":
+            fragments.extend(self._render_remote_accounts(width))
+            fragments.append(("", "─" * max(20, width - 1) + "\n"))
+            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
+            return FormattedText(fragments)
+        if self.mode == "remote-account-add":
+            fragments.extend(self._render_remote_account_add(width))
+            fragments.append(("", "─" * max(20, width - 1) + "\n"))
+            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
+            return FormattedText(fragments)
+        if self.mode == "settings":
+            fragments.extend(self._render_settings(width))
+            fragments.append(("", "─" * max(20, width - 1) + "\n"))
+            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
+            return FormattedText(fragments)
         if self.mode == "job-library":
             fragments.extend(self._render_job_library(width))
+            fragments.append(("", "─" * max(20, width - 1) + "\n"))
+            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
+            return FormattedText(fragments)
+        if self.mode == "job-builder":
+            fragments.extend(self._render_job_builder(width))
             fragments.append(("", "─" * max(20, width - 1) + "\n"))
             fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
             return FormattedText(fragments)

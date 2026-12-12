@@ -7,9 +7,15 @@ from cloudhopper.jobs.models import (
     BackupProfile,
     ComparisonSpec,
     DrimeDestination,
+    DrimeEndpoint,
     FilterSpec,
+    JobEndpoint,
+    LocalEndpoint,
     LocalSource,
+    OperationSpec,
     ProfileValidationError,
+    RcloneEndpoint,
+    RcloneJobSpec,
     RcloneSpec,
     normalize_destination_path,
     validate_credential_reference,
@@ -121,3 +127,99 @@ def test_filter_patterns_are_immutable_strings():
     assert filters.exclude == ("/.git/", "*.tmp")
     with pytest.raises(ProfileValidationError, match="strings"):
         FilterSpec(["/.git/", 2])
+
+
+def test_job_endpoints_validate_and_discriminate(tmp_path):
+    local = LocalEndpoint(tmp_path / "data")
+    rclone = RcloneEndpoint("s3-backup", "/archive/notebook/")
+    drime = DrimeEndpoint("drime-personal", 123, "  Notebook  ", "/backup/my_pc/")
+
+    assert local.type == "local"
+    assert local.needs_rebind
+    assert isinstance(local, JobEndpoint)
+    assert rclone.type == "rclone"
+    assert rclone.path == "archive/notebook"
+    assert isinstance(rclone, JobEndpoint)
+    assert drime.type == "drime"
+    assert drime.workspace_name == "Notebook"
+    assert drime.path == "backup/my_pc"
+    assert isinstance(drime, JobEndpoint)
+
+
+def test_job_endpoints_reject_invalid_bindings():
+    with pytest.raises(ProfileValidationError, match="absolute"):
+        LocalEndpoint(Path("relative"))
+    with pytest.raises(ProfileValidationError, match="remote name"):
+        RcloneEndpoint("bad:name", "archive")
+    with pytest.raises(ProfileValidationError, match="account ID"):
+        DrimeEndpoint("Drime Personal", 123, "Notebook", "backup")
+    with pytest.raises(ProfileValidationError, match="positive"):
+        DrimeEndpoint("drime-personal", 0, "Notebook", "backup")
+    with pytest.raises(ProfileValidationError, match="workspace_name"):
+        DrimeEndpoint("drime-personal", 123, " ", "backup")
+
+
+def test_operation_spec_defaults_to_safe_left_to_right_copy():
+    operation = OperationSpec()
+
+    assert operation.mode == "copy"
+    assert operation.direction == "left-to-right"
+    assert operation.source_side == "left"
+    assert operation.destination_side == "right"
+
+
+def test_operation_spec_supports_sync_in_either_direction():
+    operation = OperationSpec("sync", "right-to-left")
+
+    assert operation.mode == "sync"
+    assert operation.source_side == "right"
+    assert operation.destination_side == "left"
+
+
+@pytest.mark.parametrize("mode", ["two-way", "backup", None, []])
+def test_operation_spec_rejects_unsupported_modes(mode):
+    with pytest.raises(ProfileValidationError, match="mode"):
+        OperationSpec(mode=mode)
+
+
+@pytest.mark.parametrize("direction", ["both", "left_to_right", None, []])
+def test_operation_spec_rejects_unsupported_directions(direction):
+    with pytest.raises(ProfileValidationError, match="direction"):
+        OperationSpec(direction=direction)
+
+
+def test_comparison_uses_transfer_neutral_name_and_keeps_v1_alias():
+    comparison = ComparisonSpec(verify_after_transfer=False)
+    legacy_comparison = ComparisonSpec(verify_after_upload=False)
+
+    assert comparison.verify_after_transfer is False
+    assert comparison.verify_after_upload is False
+    assert legacy_comparison.verify_after_transfer is False
+
+
+def test_rclone_job_spec_contains_only_portable_tuning():
+    tuning = RcloneJobSpec(transfers=4, checkers=8)
+
+    assert tuning.transfers == 4
+    assert tuning.checkers == 8
+    assert not hasattr(tuning, "provision")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("transfers", 0),
+        ("transfers", True),
+        ("transfers", "4"),
+        ("checkers", -1),
+        ("checkers", False),
+    ],
+)
+def test_rclone_job_spec_rejects_invalid_tuning(field, value):
+    with pytest.raises(ProfileValidationError, match="positive integer"):
+        RcloneJobSpec(**{field: value})
+
+
+def test_operation_spec_requires_boolean_create_destination():
+    with pytest.raises(ProfileValidationError, match="create_destination"):
+        OperationSpec(create_destination="true")

@@ -153,3 +153,42 @@ def test_backup_run_requires_destination_confirmation_and_uses_shared_services(
     assert executor_calls[1][1] is planned
     assert executor_calls[1][2]["create_destination"] is True
     assert executor_calls[1][2]["resolved_token"] == "resolved-token"
+
+
+def test_config_cli_path_init_show_and_validate(tmp_path, capsys):
+    from cloudhopper.cli import main
+
+    config_file = tmp_path / "settings" / "config.toml"
+    prefix = ["--config", str(config_file)]
+
+    assert main([*prefix, "config", "path"]) == 0
+    assert capsys.readouterr().out.strip() == str(config_file)
+    assert not config_file.exists()
+
+    assert main([*prefix, "config", "init"]) == 0
+    assert config_file.is_file()
+    assert (config_file.parent / "jobs").is_dir()
+    assert (config_file.parent / "remotes.toml").is_file()
+    assert "initialized" in capsys.readouterr().out
+
+    assert main([*prefix, "config", "show"]) == 0
+    shown = capsys.readouterr().out
+    assert "rclone executable: rclone" in shown
+    assert "VaultConfig directory:" in shown
+    assert "left" not in shown
+    assert "right" not in shown
+
+    assert main([*prefix, "config", "validate"]) == 0
+    assert "Configuration is valid" in capsys.readouterr().out
+
+
+def test_config_validate_reports_invalid_schema(tmp_path, capsys):
+    from cloudhopper.cli import main
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text("schema_version = 99\n", encoding="utf-8")
+
+    result = main(["--config", str(config_file), "config", "validate"])
+
+    assert result == 2
+    assert "unsupported CloudHopper config schema version" in capsys.readouterr().err
