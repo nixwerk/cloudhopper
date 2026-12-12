@@ -1,0 +1,6 @@
+# Install from the project root: python -m pip install -r docs/requirements.txt
+-e .
+sphinx
+myst-parser
+sphinx-autodoc-typehints
+sphinx-rtd-theme
