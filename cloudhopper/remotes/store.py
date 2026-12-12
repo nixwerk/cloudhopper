@@ -46,6 +46,18 @@ class RemoteAccountStore:
             (account for account in self.list() if account.id == account_id), None
         )
 
+    def find_by_credential_ref(self, credential_ref: str) -> RemoteAccount | None:
+        matches = [
+            account
+            for account in self.list()
+            if account.credential_ref == credential_ref
+        ]
+        if len(matches) > 1:
+            raise RemoteRegistryError(
+                "multiple remote accounts match the credential reference"
+            )
+        return matches[0] if matches else None
+
     def save(self, account: RemoteAccount) -> None:
         accounts = self.list()
         if any(existing.id == account.id for existing in accounts):

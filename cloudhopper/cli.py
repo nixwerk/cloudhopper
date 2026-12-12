@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import sys
 from pathlib import Path
 
@@ -23,10 +24,21 @@ from cloudhopper.credentials import CredentialResolutionError, CredentialResolve
 from cloudhopper.doctor import run_checks
 from cloudhopper.errors import CloudHopperError
 from cloudhopper.executor import BackupEvent, BackupExecutor, BackupResult
-from cloudhopper.jobs import BackupProfileStore
-from cloudhopper.jobs.models import BackupProfile, ProfileValidationError
+from cloudhopper.jobs import BackupProfileStore, JobStore
+from cloudhopper.jobs.models import (
+    BackupProfile,
+    DrimeEndpoint,
+    LocalEndpoint,
+    ProfileValidationError,
+    RcloneEndpoint,
+    UnboundLegacyDrimeEndpoint,
+)
 from cloudhopper.planner import BackupPlan, BackupPlanner
 from cloudhopper.providers.drime import DrimeService
+from cloudhopper.remotes import (
+    RemoteAccount,
+    RemoteAccountStore,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -43,6 +55,22 @@ def _parser() -> argparse.ArgumentParser:
         "doctor", help="Check Python, terminal, rclone and optional integrations"
     )
     sub.add_parser("remotes", help="List configured rclone remotes")
+    remote = sub.add_parser("remote", help="Manage Drime accounts")
+    remote_commands = remote.add_subparsers(dest="remote_command", required=True)
+    remote_commands.add_parser("list", help="List configured Drime accounts")
+    add_remote = remote_commands.add_parser("add", help="Add a Drime account reference")
+    add_remote.add_argument("id")
+    add_remote.add_argument("label")
+    add_remote.add_argument("--credential-ref", required=True)
+    add_remote.add_argument("--rclone-name")
+    add_remote.add_argument(
+        "--provision", choices=("ephemeral", "managed-config")
+    )
+    remove_remote = remote_commands.add_parser("remove", help="Remove a Drime account")
+    remove_remote.add_argument("id")
+    remove_remote.add_argument("--yes", action="store_true", help="Confirm removal")
+    test_remote = remote_commands.add_parser("test", help="Test a Drime account")
+    test_remote.add_argument("id")
     config = sub.add_parser(
         "config", help="Manage machine-wide CloudHopper configuration"
     )
@@ -61,6 +89,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     validate.add_argument("profile", type=Path)
     backup = sub.add_parser("backup", help="Plan or run a Drime backup")
+    job_commands.add_parser("list", help="List saved jobs")
+    job_import = job_commands.add_parser("import", help="Import a portable job TOML")
+    job_import.add_argument("source", type=Path)
+    job_import.add_argument("--overwrite", action="store_true")
+    job_export = job_commands.add_parser("export", help="Export a portable job TOML")
+    job_export.add_argument("profile", type=Path)
+    job_export.add_argument("output", type=Path)
+    job_export.add_argument("--overwrite", action="store_true")
+    job_plan = job_commands.add_parser("plan", help="Preview a portable job")
+    job_plan.add_argument("profile", type=Path)
+    job_run = job_commands.add_parser("run", help="Run a portable job")
+    job_run.add_argument("profile", type=Path)
+    job_run.add_argument(
+        "--create-destination",
+        action="store_true",
+        help="Confirm creation of missing Drime destination folders",
+    )
+    job_run.add_argument(
+        "--confirm-deletions",
+        action="store_true",
+        help="Confirm moving sync deletion candidates to Drime trash",
+    )
     backup_commands = backup.add_subparsers(dest="backup_command", required=True)
     plan = backup_commands.add_parser("plan", help="Read-only backup plan preview")
     plan.add_argument("profile", type=Path)
@@ -70,6 +120,11 @@ def _parser() -> argparse.ArgumentParser:
         "--create-destination",
         action="store_true",
         help="Confirm creation of missing Drime destination folders",
+    )
+    run.add_argument(
+        "--confirm-deletions",
+        action="store_true",
+        help="Confirm moving sync deletion candidates to Drime trash",
     )
     return parser
 
@@ -151,38 +206,304 @@ async def _remotes(config_path: str | None, data_dir: str | None) -> int:
     return 0
 
 
+def _resolve_credential(resolver: CredentialResolver, reference: str) -> str:
+    if reference.startswith("vaultconfig:"):
+        password = getpass.getpass("VaultConfig passphrase: ")
+        return resolver.resolve(reference, vault_password=password)
+    return resolver.resolve(reference)
+
+
+def _remote_command(
+    args: argparse.Namespace, config_path: str | None, data_dir: str | None
+) -> int:
+    try:
+        config = load_config(config_path, data_dir)
+        store = RemoteAccountStore(config.paths.remotes_file)
+        if args.remote_command == "list":
+            table = Table(title="Drime accounts")
+            for heading in ("ID", "Label", "Credential", "Provision"):
+                table.add_column(heading)
+            for account in store.list():
+                table.add_row(
+                    account.id,
+                    account.label,
+                    account.credential_ref,
+                    account.provision or "default",
+                )
+            Console().print(table)
+            return 0
+        if args.remote_command == "add":
+            account = RemoteAccount(
+                id=args.id,
+                label=args.label,
+                provider="drime",
+                credential_ref=args.credential_ref,
+                rclone_name=args.rclone_name,
+                provision=args.provision,
+            )
+            store.save(account)
+            print(f"Added Drime account: {account.id}")
+            return 0
+        if args.remote_command == "remove":
+            if not args.yes:
+                Console(stderr=True).print(
+                    "Account removal requires --yes.", markup=False
+                )
+                return 2
+            if not store.remove(args.id):
+                Console(stderr=True).print(
+                    f"Drime account does not exist: {args.id}", markup=False
+                )
+                return 2
+            print(f"Removed Drime account: {args.id}")
+            return 0
+        account = store.get(args.id)
+        if account is None:
+            Console(stderr=True).print(
+                f"Drime account does not exist: {args.id}", markup=False
+            )
+            return 2
+        return asyncio.run(_test_remote_account(account, config))
+    except (OSError, ValueError, CredentialResolutionError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Remote account error: {exc}", markup=False)
+        return 2
+
+
+async def _test_remote_account(account: RemoteAccount, config: AppConfig) -> int:
+    resolver = CredentialResolver(config.vaultconfig_dir)
+    token = _resolve_credential(resolver, account.credential_ref)
+    workspaces = await DrimeService(token).list_workspaces()
+    print(f"Drime account is reachable: {account.id} ({len(workspaces)} workspace(s))")
+    for workspace in workspaces:
+        print(f"{workspace.id}: {workspace.name}")
+    return 0
+
+
 def _load_profile(path: Path) -> BackupProfile:
     return BackupProfileStore().load(path)
 
 
-def _job_validate(path: Path) -> int:
+def _format_job_endpoint(endpoint: object) -> str:
+    if isinstance(endpoint, LocalEndpoint):
+        return str(endpoint.path)
+    if isinstance(endpoint, DrimeEndpoint):
+        return (
+            f"Drime account {endpoint.account_id}, workspace {endpoint.workspace_id}:"
+            f"/{endpoint.path}"
+        )
+    if isinstance(endpoint, RcloneEndpoint):
+        return f"{endpoint.remote}:{endpoint.path}"
+    if isinstance(endpoint, UnboundLegacyDrimeEndpoint):
+        return f"Unbound Drime workspace {endpoint.workspace_id}:/{endpoint.path}"
+    return "Unsupported endpoint"
+
+
+def _job_store(config: AppConfig):
+    remote_store = RemoteAccountStore(config.paths.remotes_file)
+    accounts = remote_store.list()
+    return JobStore(config.paths.jobs_dir, accounts=accounts), remote_store, accounts
+
+
+def _job_validate(
+    path: Path, config_path: str | None, data_dir: str | None
+) -> int:
     console = Console()
     try:
-        profile = _load_profile(path)
-    except (OSError, ProfileValidationError) as exc:
-        Console(stderr=True).print(f"Invalid backup profile: {exc}", markup=False)
+        config = load_config(config_path, data_dir)
+        store, _remote_store, accounts = _job_store(config)
+        profile = store.load(path, accounts=accounts)
+    except (OSError, ValueError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Invalid job profile: {exc}", markup=False)
         return 2
-    console.print(f"Valid backup profile: {profile.name}", markup=False)
+    console.print(f"Valid job profile: {profile.name}", markup=False)
     console.print(f"Profile ID: {profile.profile_id}", markup=False)
-    console.print(f"Source: {profile.source.path}", markup=False, soft_wrap=True)
     console.print(
-        f"Destination: Drime workspace {profile.destination.workspace_id}:"
-        f"/{profile.destination.path}",
+        f"Source: {_format_job_endpoint(profile.source_endpoint)}",
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        f"Destination: {_format_job_endpoint(profile.destination_endpoint)}",
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        f"Operation: {profile.operation.mode} {profile.operation.direction}",
         markup=False,
     )
-    if profile.needs_source_rebind:
-        console.print(
-            "Source path is unavailable on this machine; rebind before planning.",
-            markup=False,
-        )
+    if profile.needs_rebind:
+        console.print("Job needs endpoint rebind before planning.", markup=False)
     return 0
+
+
+def _job_list(config_path: str | None, data_dir: str | None) -> int:
+    try:
+        config = load_config(config_path, data_dir)
+        store, _remote_store, accounts = _job_store(config)
+        summaries = store.list(accounts=accounts)
+    except (OSError, ValueError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not list jobs: {exc}", markup=False)
+        return 2
+    table = Table(title="Saved jobs")
+    for heading in ("Name", "ID", "Status", "File"):
+        table.add_column(heading)
+    for summary in summaries:
+        status = summary.error or ("needs rebind" if summary.needs_rebind else "ready")
+        table.add_row(
+            summary.name, summary.profile_id or "-", status, str(summary.path)
+        )
+    Console().print(table)
+    return 0
+
+
+def _job_import(
+    source: Path, config_path: str | None, data_dir: str | None, *, overwrite: bool
+) -> int:
+    try:
+        config = load_config(config_path, data_dir)
+        store, _remote_store, accounts = _job_store(config)
+        profile = store.import_file(source, accounts=accounts)
+        path = store.save(profile, overwrite=overwrite)
+    except (OSError, ValueError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not import job: {exc}", markup=False)
+        return 2
+    print(f"Imported job {profile.profile_id}: {path}")
+    return 0
+
+
+def _job_export(
+    source: Path,
+    output: Path,
+    config_path: str | None,
+    data_dir: str | None,
+    *,
+    overwrite: bool,
+) -> int:
+    try:
+        config = load_config(config_path, data_dir)
+        store, _remote_store, accounts = _job_store(config)
+        profile = store.load(source, accounts=accounts)
+        path = store.export_file(profile, output, overwrite=overwrite)
+    except (OSError, ValueError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not export job: {exc}", markup=False)
+        return 2
+    print(f"Exported job {profile.profile_id}: {path}")
+    return 0
+
+
+async def _prepare_job_plan(
+    path: Path, config: AppConfig
+) -> tuple[
+    BackupPlan,
+    DrimeService,
+    CredentialResolver,
+    str,
+    RemoteAccountStore,
+    RemoteAccount,
+]:
+    store, remote_store, accounts = _job_store(config)
+    profile = store.load(path, accounts=accounts)
+    source = profile.source_endpoint
+    destination = profile.destination_endpoint
+    if not isinstance(source, LocalEndpoint) or not isinstance(
+        destination, DrimeEndpoint
+    ):
+        raise ProfileValidationError(
+            "job planning currently requires a local source and bound Drime destination"
+        )
+    account = remote_store.get(destination.account_id)
+    if account is None:
+        raise ProfileValidationError(
+            f"Drime account is not configured: {destination.account_id}"
+        )
+    resolver = CredentialResolver(config.vaultconfig_dir)
+    token = _resolve_credential(resolver, account.credential_ref)
+    drime = DrimeService(token)
+    plan = await BackupPlanner(drime).plan(
+        profile, provision=account.provision or config.rclone.provision
+    )
+    return plan, drime, resolver, token, remote_store, account
+
+
+async def _job_plan(path: Path, config_path: str | None, data_dir: str | None) -> int:
+    console = Console()
+    try:
+        config = load_config(config_path, data_dir)
+        plan, _drime, _resolver, _token, _remote_store, _account = (
+            await _prepare_job_plan(path, config)
+        )
+    except (OSError, ValueError, CredentialResolutionError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not plan job: {exc}", markup=False)
+        return 2
+    _print_backup_plan(plan, console)
+    return 0 if plan.can_run else 2
+
+
+async def _job_run(
+    path: Path,
+    config_path: str | None,
+    data_dir: str | None,
+    *,
+    create_destination: bool,
+    confirm_deletions: bool,
+) -> int:
+    console = Console()
+    try:
+        config = load_config(config_path, data_dir)
+        plan, drime, resolver, token, remote_store, account = await _prepare_job_plan(
+            path, config
+        )
+    except (OSError, ValueError, CredentialResolutionError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not plan job: {exc}", markup=False)
+        return 2
+    _print_backup_plan(plan, console)
+    if not plan.can_run:
+        return 2
+    if plan.destination_create_segments and not create_destination:
+        Console(stderr=True).print(
+            "Destination creation requires --create-destination.", markup=False
+        )
+        return 2
+    if plan.deletion_candidates and not confirm_deletions:
+        Console(stderr=True).print(
+            "Sync deletions require --confirm-deletions.", markup=False
+        )
+        return 2
+
+    async def report(event: BackupEvent) -> None:
+        console.print(f"{event.phase.value}: {event.message}", markup=False)
+
+    executor = BackupExecutor(
+        drime,
+        RcloneRunner(config.rclone_executable, config.rclone_config),
+        credential_resolver=resolver,
+        remote_store=remote_store,
+    )
+    try:
+        result = await executor.execute(
+            plan,
+            create_destination=create_destination,
+            confirm_deletions=confirm_deletions,
+            account_id=account.id,
+            resolved_token=token,
+            on_event=report,
+        )
+    except (RcloneError, CredentialResolutionError, CloudHopperError, OSError) as exc:
+        Console(stderr=True).print(f"Job failed: {exc}", markup=False)
+        return 1
+    console.print(f"Job result: {result.status}", markup=False)
+    for warning in result.warnings:
+        console.print(f"Warning: {warning}", markup=False)
+    return (
+        0 if result.status in {"no_op", "completed", "completed_with_warnings"} else 1
+    )
 
 
 async def _prepare_backup_plan(
     profile: BackupProfile, config: AppConfig
 ) -> tuple[BackupPlan, DrimeService, CredentialResolver, str]:
     resolver = CredentialResolver(config.vaultconfig_dir)
-    token = resolver.resolve(profile.destination.credential_ref)
+    token = _resolve_credential(resolver, profile.destination.credential_ref)
     drime = DrimeService(token)
     plan = await BackupPlanner(drime).plan(profile)
     return plan, drime, resolver, token
@@ -200,7 +521,8 @@ def _print_backup_plan(plan: BackupPlan, console: Console) -> None:
         f"included: {plan.included_files}; excluded: {plan.excluded_files}; "
         f"upload: {len(plan.upload_files)} files / {plan.upload_bytes} bytes; "
         f"skip: {len(plan.skip_files)} files / {plan.skip_bytes} bytes; "
-        f"conflicts: {len(plan.conflicts) + len(plan.conflict_files)}; delete: 0 files",
+        f"conflicts: {len(plan.conflicts) + len(plan.conflict_files)}; "
+        f"delete: {len(plan.deletion_candidates)} files",
         markup=False,
     )
     if plan.destination_create_segments:
@@ -219,6 +541,13 @@ def _print_backup_plan(plan: BackupPlan, console: Console) -> None:
             planned.action.value,
             str(planned.size),
             planned.reason,
+        )
+    for candidate in plan.deletion_candidates:
+        table.add_row(
+            candidate.relative_path,
+            "trash",
+            str(candidate.size),
+            "sync deletion candidate",
         )
     console.print(table)
     for conflict in plan.conflicts:
@@ -258,12 +587,17 @@ async def _backup_run(
     data_dir: str | None,
     *,
     create_destination: bool,
+    confirm_deletions: bool = False,
 ) -> int:
     console = Console()
     try:
         profile = _load_profile(path)
         config = load_config(config_path, data_dir)
         plan, drime, resolver, token = await _prepare_backup_plan(profile, config)
+        remote_store = RemoteAccountStore(config.paths.remotes_file)
+        account = remote_store.find_by_credential_ref(
+            profile.destination.credential_ref
+        )
     except (
         OSError,
         ValueError,
@@ -288,12 +622,15 @@ async def _backup_run(
         drime,
         RcloneRunner(config.rclone_executable, config.rclone_config),
         credential_resolver=resolver,
+        remote_store=remote_store,
     )
     try:
         result: BackupResult = await executor.execute(
             plan,
             create_destination=create_destination,
+            account_id=account.id if account is not None else None,
             resolved_token=token,
+            confirm_deletions=confirm_deletions,
             on_event=report,
         )
     except (RcloneError, CredentialResolutionError, CloudHopperError, OSError) as exc:
@@ -315,14 +652,46 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_doctor(args.config, args.data_dir))
     if args.command == "remotes":
         return asyncio.run(_remotes(args.config, args.data_dir))
+    if args.command == "remote":
+        return _remote_command(args, args.config, args.data_dir)
     if args.command == "config-example":
         Console(stderr=True).print(
             "config-example is deprecated; use cloudhopper config init.", markup=False
         )
         print(example_config(), end="")
         return 0
-    if args.command == "job" and args.job_command == "validate":
-        return _job_validate(args.profile)
+    if args.command == "job":
+        if args.job_command == "validate":
+            return _job_validate(args.profile, args.config, args.data_dir)
+        if args.job_command == "list":
+            return _job_list(args.config, args.data_dir)
+        if args.job_command == "import":
+            return _job_import(
+                args.source,
+                args.config,
+                args.data_dir,
+                overwrite=args.overwrite,
+            )
+        if args.job_command == "export":
+            return _job_export(
+                args.profile,
+                args.output,
+                args.config,
+                args.data_dir,
+                overwrite=args.overwrite,
+            )
+        if args.job_command == "plan":
+            return asyncio.run(_job_plan(args.profile, args.config, args.data_dir))
+        if args.job_command == "run":
+            return asyncio.run(
+                _job_run(
+                    args.profile,
+                    args.config,
+                    args.data_dir,
+                    create_destination=args.create_destination,
+                    confirm_deletions=args.confirm_deletions,
+                )
+            )
     if args.command == "backup":
         if args.backup_command == "plan":
             return asyncio.run(_backup_plan(args.profile, args.config, args.data_dir))
@@ -333,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.config,
                     args.data_dir,
                     create_destination=args.create_destination,
+                    confirm_deletions=args.confirm_deletions,
                 )
             )
 

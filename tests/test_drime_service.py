@@ -43,6 +43,7 @@ class FakeClient:
         self.file_entry = None
         self.integrity_response = None
         self.metadata_calls = []
+        self.trash_calls = []
 
     def get_workspaces(self):
         return self.workspaces
@@ -61,6 +62,10 @@ class FakeClient:
         self.metadata_calls.append((entry_id, last_modified))
         return {"status": "updated"}
 
+
+    def delete_file_entries(self, entry_ids, *, delete_forever, workspace_id):
+        self.trash_calls.append((entry_ids, delete_forever, workspace_id))
+        return {"status": "trashed"}
 
 def _entry(**values):
     defaults = {
@@ -239,6 +244,14 @@ def test_hash_verification_and_mtime_metadata_use_public_api():
     asyncio.run(service.set_client_mtime(41, 1712345678000))
 
     assert client.metadata_calls == [(41, 1712345678000)]
+
+
+def test_trash_file_entries_requests_recoverable_trash_only():
+    client = FakeClient()
+
+    asyncio.run(_service(client).trash_file_entries(123, (41, 42)))
+
+    assert client.trash_calls == [([41, 42], False, 123)]
 
 
 def test_authentication_errors_are_typed_and_redacted():

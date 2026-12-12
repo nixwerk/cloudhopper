@@ -14,7 +14,7 @@ from types import MappingProxyType
 
 from cloudhopper.backends.rclone import RcloneRunner
 from cloudhopper.errors import RcloneProvisioningError
-from cloudhopper.jobs.models import BackupProfile
+from cloudhopper.jobs.models import BackupProfile, DrimeEndpoint
 
 _REMOTE_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
@@ -45,7 +45,43 @@ class RcloneRemoteProvisioner:
         self.runner = runner
 
     async def provision(
-        self, profile: BackupProfile, token: str
+        self,
+        profile: BackupProfile,
+        token: str,
+        *,
+        account_id: str | None = None,
+    ) -> ProvisionedRcloneRemote:
+        identity = profile.profile_id if account_id is None else account_id
+        return await self._provision(
+            identity,
+            profile.destination.workspace_id,
+            profile.destination.path,
+            profile.rclone.provision,
+            token,
+        )
+
+    async def provision_endpoint(
+        self,
+        endpoint: DrimeEndpoint,
+        token: str,
+        *,
+        provision: str = "ephemeral",
+    ) -> ProvisionedRcloneRemote:
+        return await self._provision(
+            endpoint.account_id,
+            endpoint.workspace_id,
+            endpoint.path,
+            provision,
+            token,
+        )
+
+    async def _provision(
+        self,
+        account_id: str,
+        workspace_id: int,
+        path: str,
+        provision: str,
+        token: str,
     ) -> ProvisionedRcloneRemote:
         if (
             not isinstance(token, str)
@@ -54,12 +90,10 @@ class RcloneRemoteProvisioner:
         ):
             raise RcloneProvisioningError("Drime credential is empty or malformed")
 
-        name = self.remote_name(profile.profile_id)
-        environment = MappingProxyType(
-            self.environment(name, token, profile.destination.workspace_id)
-        )
-        destination = f"{name}:{profile.destination.path}"
-        if profile.rclone.provision == "ephemeral":
+        name = self.remote_name(account_id)
+        environment = MappingProxyType(self.environment(name, token, workspace_id))
+        destination = f"{name}:{path}"
+        if provision == "ephemeral":
             return ProvisionedRcloneRemote(
                 name=name,
                 destination=destination,
@@ -67,11 +101,11 @@ class RcloneRemoteProvisioner:
                 config_path=None,
                 warning=None,
             )
+        if provision != "managed-config":
+            raise RcloneProvisioningError("unsupported rclone provisioning mode")
 
         config_path = await self._managed_config_path(environment)
-        self._write_managed_remote(
-            config_path, name, token, profile.destination.workspace_id
-        )
+        self._write_managed_remote(config_path, name, token, workspace_id)
         return ProvisionedRcloneRemote(
             name=name,
             destination=destination,
@@ -84,15 +118,14 @@ class RcloneRemoteProvisioner:
         )
 
     @staticmethod
-    def remote_name(profile_id: str) -> str:
-        if not isinstance(profile_id, str) or not profile_id:
-            raise RcloneProvisioningError("backup profile ID is invalid")
-        suffix = hashlib.sha256(profile_id.encode("utf-8")).hexdigest()[:16]
+    def remote_name(account_id: str) -> str:
+        if not isinstance(account_id, str) or not account_id:
+            raise RcloneProvisioningError("Drime account ID is invalid")
+        suffix = hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:16]
         name = f"cloudhopper_drime_{suffix}"
         if _REMOTE_NAME.fullmatch(name) is None:
             raise RcloneProvisioningError("generated rclone remote name is invalid")
         return name
-
     @staticmethod
     def environment(name: str, token: str, workspace_id: int) -> dict[str, str]:
         if _REMOTE_NAME.fullmatch(name) is None:

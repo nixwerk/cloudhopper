@@ -1,22 +1,14 @@
-# CloudHopper MVP
+# CloudHopper
 
-CloudHopper is a portable terminal file manager for local paths and rclone remotes. The
-base application uses the installed `rclone` executable for transfers and adds optional
-native provider adapters instead of forking or modifying rclone.
+CloudHopper is a terminal file manager for local paths and rclone remotes. Its existing `prompt_toolkit` TUI provides browsing and job/account management. The CLI provides machine-local configuration and a cautious local-to-Drime copy/sync workflow. rclone remains responsible for moving file bytes.
 
-This repository is intentionally a **first working MVP**, not the complete
-synchronization engine described in the design. It implements the M0 foundation and the
-safest useful slice of M1: responsive browsing, remote discovery, dual-pane/narrow-pane
-navigation, marking, explicit copy-plan confirmation, real rclone output during
-transfers, diagnostics, and stable provider/credential extension points.
+The job workflow is intentionally scoped: `job plan` and `job run` currently require a local source and a bound Drime destination. Other endpoint types can be selected and stored in jobs, but are not yet supported by that transfer path.
 
 ## Why this architecture
 
 - **rclone stays authoritative for generic transfers.** CloudHopper launches it with an
   argument array (`shell=False` by construction through `create_subprocess_exec`).
-- **Native APIs enrich rather than replace generic remotes.** `pydrime` is optional and
-  the Drime adapter is deliberately conservative until account/workspace/root binding
-  and hash semantics are verified live.
+- **Drime APIs handle provider-specific planning.** `pydrime` is optional. CloudHopper binds operations to a configured account and workspace, uses Drime hashes for conservative comparisons, and sends confirmed sync removals to recoverable trash. rclone transfers the file bytes.
 - **VaultConfig remains the owner of secret-at-rest behavior.** CloudHopper stores only
   a credential reference and can resolve either VaultConfig's reversible-obfuscation
   form or a passphrase-encrypted config after VaultConfig unlocks it.
@@ -56,8 +48,11 @@ python -m pip install -e '.[all]'
 ## Run
 
 ```bash
+cloudhopper config init
 cloudhopper doctor
-cloudhopper remotes
+cloudhopper remotes          # list rclone config remotes
+cloudhopper remote list      # list CloudHopper Drime accounts
+cloudhopper job list
 cloudhopper
 ```
 
@@ -76,44 +71,106 @@ Space            mark/unmark
  q               quit
 ```
 
+
+Use `C` to create a portable job and `J` to open the job library. In the library,
+`Enter` loads a job without transferring data, `E` edits it, and lowercase `e`
+exports it. After loading a schema-v2 job, press `P` to review a plan and `R` to
+run it. Sync plans with deletion candidates require `Y`; `n` or Escape cancels.
 At terminal widths below 90 columns, CloudHopper shows one pane plus the other pane's
 location. This is the intended Termux/SSH compact mode.
 
 ## Configuration
 
-Print a starter file with:
+`cloudhopper config init` creates the machine configuration, jobs directory, and remote-account registry. Defaults use `platformdirs`; override them with `--config` or `--data-dir`. Use `cloudhopper config show` to inspect resolved paths and `cloudhopper config validate` to validate the file.
 
-```bash
-cloudhopper config-example
-```
-
-Default location is platform-specific via `platformdirs`. You can override it with
-`--config`.
-
-Example:
+The global configuration stores machine settings, not pane locations or credentials. Optional path values are resolved relative to the config directory.
 
 ```toml
-[app]
-left = "."
-right = "~"
+schema_version = 2
+
+[paths]
+data_dir = "~/.local/share/cloudhopper"
+vaultconfig_dir = "~/.config/vaultconfig"
 
 [rclone]
 executable = "rclone"
-# config_path = "~/.config/rclone/rclone.conf"
+config_path = "~/.config/rclone/rclone.conf"
+provision = "ephemeral"
 
-[vaultconfig]
-# directory = "~/.config/vaultconfig"
+[ui]
+confirm_before_run = true
+confirm_destructive_sync = true
+show_hidden = true
 ```
 
-Credential references supported by the extension API are:
+The remote-account registry contains non-secret references. Add an account without passing its token on the command line:
 
-```text
-env:DRIME_API_TOKEN
-vaultconfig:drime:token
+```bash
+cloudhopper remote add drime-work "Drime Work" \
+  --credential-ref env:DRIME_API_TOKEN --provision ephemeral
+cloudhopper remote list
+cloudhopper remote test drime-work
+cloudhopper remote remove drime-work --yes
 ```
 
-CloudHopper does not write resolved values to its own configuration or history.
+Supported credential references are `env:VARIABLE_NAME` and `vaultconfig:PROFILE:KEY`. `remote test` prompts for a VaultConfig passphrase when needed. CloudHopper never writes resolved credentials to the job file or its own configuration.
 
+## Portable jobs
+
+Schema-v2 jobs store two endpoints, an operation, filters, comparison settings, and rclone tuning. A job stores a Drime account ID and workspace, not a token. Local paths are machine-specific and may need rebinding after import.
+
+Example local-to-Drime copy job:
+
+```toml
+schema_version = 2
+profile_id = "project-docs"
+name = "Project documents"
+
+[operation]
+mode = "copy"
+direction = "left-to-right"
+create_destination = false
+
+[left]
+type = "local"
+path = "/home/alice/Documents/project"
+
+[right]
+type = "drime"
+account = "drime-work"
+workspace_id = 123
+workspace_name = "Work"
+path = "backups/project"
+
+[filters]
+exclude = ["/.git/", "*.tmp"]
+
+[comparison]
+algorithm = "sha256"
+verify_after_transfer = true
+preserve_mtime = true
+
+[rclone]
+transfers = 4
+checkers = 8
+```
+
+Manage and run jobs with:
+
+```bash
+cloudhopper job list
+cloudhopper job validate ~/.config/cloudhopper/jobs/project-docs.toml
+cloudhopper job import ./project-docs.toml
+cloudhopper job export ~/.config/cloudhopper/jobs/project-docs.toml ./portable.toml
+cloudhopper job plan ~/.config/cloudhopper/jobs/project-docs.toml
+cloudhopper job run ~/.config/cloudhopper/jobs/project-docs.toml
+```
+
+Add `--create-destination` to confirm creating missing Drime folders. Sync plans list remote-only files as deletion candidates only when the paths are not excluded and the local scan is complete. `job run` requires `--confirm-deletions` before moving those files to Drime trash. The operation is recoverable, not a permanent delete.
+
+The CLI currently executes local-source to bound-Drime-destination jobs. The endpoint model can also represent rclone endpoints, but other endpoint pairs are not yet supported by this planning and execution path.
+
+Legacy schema-v1 backup profiles remain supported by `backup plan` and `backup run`. Those commands are compatibility paths; use `job` commands for schema-v2 jobs. `cloudhopper config-example` is deprecated; use `cloudhopper config init`.
 ## Dynamic versioning
 
 The project uses `setuptools_scm` with a flat package layout (no `src/`). In a Git
@@ -128,16 +185,11 @@ python -m build
 ```
 
 ## Current limitations
+## Current scope
 
-This MVP intentionally does **not** implement delete, move, rename, mkdir, mirror,
-bisync, saved jobs, automatic conflict resolution, provider account binding,
-provider-native transfers, or enhanced inter-cloud reconciliation. Copy is the only
-mutating operation. The confirmation dialog is a review boundary, not a transaction.
+The generic file manager supports browsing and explicit rclone copy. Portable job planning and execution currently support a local source and a bound Drime destination. Generic remote-to-remote jobs, Drime-source downloads, move, rename, mkdir, bisync, and automatic conflict resolution are not implemented.
 
-The TUI relays rclone's own transfer statistics/log output instead of inventing
-progress. Cancellation of an in-flight copy from the TUI is not implemented yet; use
-this MVP on scratch data until cancellation/reconciliation and integration tests are
-expanded.
+Sync deletion candidates are sent to Drime trash only after explicit confirmation. CloudHopper does not permanently delete those files. Plans and confirmations are review boundaries, not transactions. The TUI relays rclone's actual transfer output; cancellation of an in-flight transfer is not implemented.
 
 ## Name note
 

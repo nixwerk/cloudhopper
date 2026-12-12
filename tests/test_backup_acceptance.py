@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from cloudhopper.backends.rclone_config import RcloneRemoteProvisioner
 from cloudhopper.executor import BackupExecutor
@@ -12,8 +13,12 @@ from cloudhopper.jobs.models import (
     BackupProfile,
     ComparisonSpec,
     DrimeDestination,
+    DrimeEndpoint,
     FilterSpec,
+    JobProfile,
+    LocalEndpoint,
     LocalSource,
+    OperationSpec,
 )
 from cloudhopper.models import Location
 from cloudhopper.planner import BackupPlanner, PlannedAction
@@ -210,3 +215,49 @@ def test_saved_profile_backup_skips_unchanged_files_and_uploads_same_size_change
         ("env:DRIME_TOKEN", None),
         ("env:DRIME_TOKEN", None),
     ]
+
+
+
+def test_v2_job_execution_uses_selected_direction_and_account_identity(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "data.txt").write_bytes(b"job data")
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-acceptance",
+        name="portable-job",
+        left=DrimeEndpoint("drime-primary", 123, "workspace", "backup/my_pc"),
+        right=LocalEndpoint(source),
+        operation=OperationSpec(direction="right-to-left"),
+    )
+    drime = FakeDrime()
+    rclone = FakeRclone(drime)
+    plan = asyncio.run(BackupPlanner(drime).plan(profile))
+    credentials = FakeCredentialResolver()
+
+    class AccountStore:
+        @staticmethod
+        def get(account_id):
+            assert account_id == "drime-primary"
+            return SimpleNamespace(credential_ref="env:ACCOUNT_TOKEN")
+    executor = BackupExecutor(
+        drime,
+        rclone,
+        credential_resolver=credentials,
+        remote_store=AccountStore(),
+    )
+
+    result = asyncio.run(
+        executor.execute(plan)
+    )
+    assert credentials.references == [("env:ACCOUNT_TOKEN", None)]
+
+    remote_name = RcloneRemoteProvisioner.remote_name("drime-primary")
+    assert plan.account_id == "drime-primary"
+    assert result.status == "completed"
+    assert rclone.copy_calls[0][2] == ("data.txt",)
+    assert rclone.copy_calls[0][1] == f"{remote_name}:backup/my_pc"
+    assert rclone.list_calls[0][0] == Location.remote_path(
+        remote_name, "backup/my_pc"
+    )
+    assert drime.files["data.txt"].file_hash == hashlib.sha256(b"job data").hexdigest()

@@ -25,6 +25,26 @@ def test_remote_store_lists_empty_and_saves_account(tmp_path):
     assert store.list() == [_account()]
 
 
+
+
+def test_remote_store_finds_accounts_by_credential_reference(tmp_path):
+    store = RemoteAccountStore(tmp_path / "remotes.toml")
+    account = _account()
+    store.save(account)
+
+    assert store.find_by_credential_ref(account.credential_ref) == account
+    assert store.find_by_credential_ref("env:DRIME_TOKEN") is None
+
+    second = RemoteAccount(
+        id="drime-work",
+        label="Work",
+        provider="drime",
+        credential_ref=account.credential_ref,
+    )
+    store.save(second)
+    with pytest.raises(RemoteRegistryError, match="multiple remote accounts"):
+        store.find_by_credential_ref(account.credential_ref)
+
 def test_remote_store_rejects_duplicate_ids_and_updates(tmp_path):
     store = RemoteAccountStore(tmp_path / "remotes.toml")
     store.save(_account())

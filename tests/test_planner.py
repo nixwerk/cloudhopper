@@ -9,8 +9,12 @@ from cloudhopper.jobs.models import (
     BackupProfile,
     ComparisonSpec,
     DrimeDestination,
+    DrimeEndpoint,
     FilterSpec,
+    JobProfile,
+    LocalEndpoint,
     LocalSource,
+    OperationSpec,
 )
 from cloudhopper.planner import BackupPlanner, PlannedAction
 from cloudhopper.providers.drime import RemoteFileRef, RemoteInventory
@@ -67,6 +71,58 @@ def _sha256(data):
 def _plan(profile, drime, **kwargs):
     return asyncio.run(BackupPlanner(drime, **kwargs).plan(profile))
 
+
+def test_job_planning_uses_selected_direction_for_drime_destination(tmp_path):
+    (tmp_path / "report.txt").write_text("new report")
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-1",
+        name="nightly",
+        left=DrimeEndpoint("account-1", 123, "workspace", "backup/dest"),
+        right=LocalEndpoint(tmp_path),
+        operation=OperationSpec(direction="right-to-left"),
+    )
+
+    plan = _plan(profile, FakeDrime())
+
+    assert plan.account_id == "account-1"
+    assert plan.profile.source.path == tmp_path
+    assert plan.profile.destination.workspace_id == 123
+    assert plan.profile.destination.path == "backup/dest"
+    assert plan.profile.rclone.provision == "ephemeral"
+    assert [file.relative_path for file in plan.upload_files] == ["report.txt"]
+
+
+def test_sync_job_plans_only_nonexcluded_remote_only_deletion_candidates(tmp_path):
+    content = b"present"
+    (tmp_path / "present.txt").write_bytes(content)
+    inventory = RemoteInventory(
+        files=(
+            _remote("present.txt", len(content), _sha256(content), 1),
+            _remote("remote-only.txt", 4, _sha256(b"gone"), 2),
+            _remote(".git/config", 6, _sha256(b"config"), 3),
+        ),
+        folders=(".git",),
+    )
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-1",
+        name="sync",
+        left=LocalEndpoint(tmp_path),
+        right=DrimeEndpoint("account-1", 123, "workspace", "backup/dest"),
+        operation=OperationSpec(mode="sync"),
+        filters=FilterSpec(("/.git/",)),
+    )
+
+    plan = _plan(profile, FakeDrime(inventory))
+
+    assert plan.sync
+    assert plan.can_run
+    assert plan.upload_files == ()
+    assert [candidate.relative_path for candidate in plan.deletion_candidates] == [
+        "remote-only.txt"
+    ]
+    assert plan.deletion_candidates[0].remote_entry_id == 2
 
 def test_missing_destination_plans_uploads_and_only_missing_folder_segments(tmp_path):
     (tmp_path / "report.txt").write_bytes(b"new report")
@@ -204,6 +260,39 @@ def test_incomplete_scan_is_an_explicit_run_blocking_issue(tmp_path):
     assert plan.scan_warnings == ("restricted: permission denied",)
     assert plan.issues[0].blocks_run
     assert not plan.can_run
+
+
+def test_incomplete_sync_scan_suppresses_remote_deletion_candidates(tmp_path):
+    scan = SourceScan(
+        root=tmp_path,
+        entries=(),
+        warnings=(ScanWarning("restricted", "permission denied", "unreadable", True),),
+    )
+
+    class PartialScanner:
+        def scan(self, source):
+            return scan
+
+    inventory = RemoteInventory(
+        files=(_remote("remote-only.txt", 4, _sha256(b"gone"), 7),),
+        folders=(),
+    )
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="job-1",
+        name="sync",
+        left=LocalEndpoint(tmp_path),
+        right=DrimeEndpoint("account-1", 123, "workspace", "backup/dest"),
+        operation=OperationSpec(mode="sync"),
+    )
+    planner = BackupPlanner(
+        FakeDrime(inventory), scanner_factory=lambda matcher: PartialScanner()
+    )
+
+    plan = asyncio.run(planner.plan(profile))
+
+    assert not plan.can_run
+    assert plan.deletion_candidates == ()
 
 
 def test_hash_failure_becomes_a_blocking_path_issue(tmp_path):

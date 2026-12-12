@@ -11,6 +11,7 @@ from cloudhopper.errors import RcloneProvisioningError
 from cloudhopper.jobs.models import (
     BackupProfile,
     DrimeDestination,
+    DrimeEndpoint,
     LocalSource,
     RcloneSpec,
 )
@@ -50,6 +51,23 @@ def test_ephemeral_remote_uses_portable_name_and_env_only_token(tmp_path):
     assert remote.config_path is None
     assert remote.warning is None
 
+
+
+
+def test_endpoint_provisioning_uses_account_identity_and_workspace(tmp_path):
+    provisioner = RcloneRemoteProvisioner(RcloneRunner("not-installed"))
+    first_endpoint = DrimeEndpoint("drime-personal", 123, "home", "backup")
+    second_endpoint = DrimeEndpoint("drime-personal", 456, "work", "archive")
+
+    home = asyncio.run(provisioner.provision_endpoint(first_endpoint, "token"))
+    work = asyncio.run(provisioner.provision_endpoint(second_endpoint, "token"))
+
+    assert home.name == work.name == provisioner.remote_name("drime-personal")
+    assert home.destination == f"{home.name}:backup"
+    assert work.destination == f"{work.name}:archive"
+    workspace_key = f"RCLONE_CONFIG_{home.name.upper()}_WORKSPACE_ID"
+    assert home.extra_env[workspace_key] == "123"
+    assert work.extra_env[workspace_key] == "456"
 
 def test_managed_config_preserves_other_remotes_and_warns_about_token(tmp_path):
     config_path = tmp_path / "rclone.conf"

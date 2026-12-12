@@ -337,15 +337,18 @@ class JobStore:
         )
         self.accounts = tuple(accounts)
 
-    def list(self) -> list[StoredJobSummary]:
+    def list(
+        self, *, accounts: Iterable[Any] | None = None
+    ) -> list[StoredJobSummary]:
         if not self.directory.is_dir():
             return []
+        account_records = self.accounts if accounts is None else tuple(accounts)
         summaries: list[StoredJobSummary] = []
         for path in sorted(
             self.directory.glob("*.toml"), key=lambda item: item.name.casefold()
         ):
             try:
-                profile = self.load(path)
+                profile = self.load(path, accounts=account_records)
             except (OSError, ProfileValidationError) as exc:
                 summaries.append(
                     StoredJobSummary(path, None, path.stem, False, str(exc))

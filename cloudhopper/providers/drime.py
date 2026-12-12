@@ -187,6 +187,30 @@ class DrimeService:
             self._client.set_file_metadata, entry_id, last_modified=epoch_ms
         )
 
+    async def trash_file_entries(
+        self, workspace_id: int, entry_ids: tuple[int, ...] | list[int]
+    ) -> None:
+        if isinstance(workspace_id, bool) or not isinstance(workspace_id, int):
+            raise TypeError("workspace_id must be an integer")
+        if workspace_id <= 0:
+            raise ValueError("workspace_id must be positive")
+        ids = tuple(entry_ids)
+        if any(
+            isinstance(entry_id, bool)
+            or not isinstance(entry_id, int)
+            or entry_id <= 0
+            for entry_id in ids
+        ):
+            raise ValueError("Drime entry IDs must be positive integers")
+        if not ids:
+            return
+        await self._invoke(
+            self._client.delete_file_entries,
+            list(ids),
+            delete_forever=False,
+            workspace_id=workspace_id,
+        )
+
     @staticmethod
     def parse_integrity_response(response: Any) -> IntegrityResult:
         if isinstance(response, bool):

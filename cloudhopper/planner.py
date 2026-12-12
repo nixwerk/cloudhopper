@@ -17,7 +17,16 @@ from cloudhopper.errors import (
 )
 from cloudhopper.filters import ExclusionMatcher
 from cloudhopper.hashing import HashSnapshot, hash_file
-from cloudhopper.jobs.models import BackupProfile
+from cloudhopper.jobs.models import (
+    BackupProfile,
+    DrimeDestination,
+    DrimeEndpoint,
+    JobProfile,
+    LocalEndpoint,
+    LocalSource,
+    ProfileValidationError,
+    RcloneSpec,
+)
 from cloudhopper.providers.drime import DrimeService, RemoteFileRef, RemoteInventory
 from cloudhopper.scanner import BackupScanner, ScannedEntry
 
@@ -58,6 +67,13 @@ class PlanIssue:
     message: str
     blocks_run: bool = True
 
+@dataclass(frozen=True)
+class PlannedDeletion:
+    relative_path: str
+    remote_entry_id: int
+    size: int
+
+
 
 @dataclass(frozen=True)
 class BackupPlan:
@@ -73,6 +89,9 @@ class BackupPlan:
     destination_create_segments: tuple[str, ...]
     conflicts: tuple[PlanConflict, ...]
     issues: tuple[PlanIssue, ...]
+    account_id: str | None = None
+    sync: bool = False
+    deletion_candidates: tuple[PlannedDeletion, ...] = ()
 
     @property
     def upload_files(self) -> tuple[PlannedFile, ...]:
@@ -117,7 +136,15 @@ class BackupPlanner:
         self.scanner_factory = scanner_factory
         self.hasher = hasher
 
-    async def plan(self, profile: BackupProfile) -> BackupPlan:
+    async def plan(
+        self, profile: BackupProfile | JobProfile, *, provision: str = "ephemeral"
+    ) -> BackupPlan:
+        account_id = None
+        sync = False
+        if isinstance(profile, JobProfile):
+            profile, account_id, sync = _backup_profile_for_job(
+                profile, provision=provision
+            )
         matcher = ExclusionMatcher(profile.filters.exclude)
         scanner = self.scanner_factory(matcher)
         scan = await asyncio.to_thread(scanner.scan, profile.source)
@@ -167,6 +194,25 @@ class BackupPlanner:
                 )
             )
 
+        deletion_candidates: tuple[PlannedDeletion, ...] = ()
+        if (
+            sync
+            and not any(issue.blocks_run for issue in issues)
+            and not conflicts
+            and not any(
+                file.action is PlannedAction.CONFLICT for file in planned_files
+            )
+        ):
+            local_paths = {entry.relative_path for entry in scan.included_files}
+            deletion_candidates = tuple(
+                PlannedDeletion(path, remote.id, remote.size)
+                for path, remote in sorted(remote_files.items())
+                if path not in local_paths
+                and not _path_is_excluded(matcher, path)
+                and not any(
+                    parent in local_paths for parent in _parent_paths(path)
+                )
+            )
         planned_files.sort(key=lambda file: file.relative_path)
         conflicts.sort(key=lambda conflict: (conflict.relative_path, conflict.reason))
         issues.sort(
@@ -185,6 +231,9 @@ class BackupPlanner:
             destination_create_segments=create_segments,
             conflicts=tuple(conflicts),
             issues=tuple(issues),
+            account_id=account_id,
+            sync=sync,
+            deletion_candidates=deletion_candidates,
         )
 
     async def _resolve_destination(
@@ -462,6 +511,39 @@ class BackupPlanner:
         )
 
 
+def _backup_profile_for_job(
+    job: JobProfile, *, provision: str
+) -> tuple[BackupProfile, str, bool]:
+    source = job.source_endpoint
+    destination = job.destination_endpoint
+    if not isinstance(source, LocalEndpoint) or not isinstance(
+        destination, DrimeEndpoint
+    ):
+        raise ProfileValidationError(
+            "Drime job planning requires a local source and Drime destination"
+        )
+    profile = BackupProfile(
+        schema_version=1,
+        profile_id=job.profile_id,
+        name=job.name,
+        source=LocalSource(source.path, source.follow_symlinks),
+        destination=DrimeDestination(
+            "env:DRIME_TOKEN",
+            destination.workspace_id,
+            destination.workspace_name,
+            destination.path,
+        ),
+        filters=job.filters,
+        comparison=job.comparison,
+        rclone=RcloneSpec(
+            provision=provision,
+            transfers=job.rclone.transfers,
+            checkers=job.rclone.checkers,
+        ),
+    )
+    return profile, destination.account_id, job.operation.mode == "sync"
+
+
 def _valid_sha256(value: str | None) -> str | None:
     if value is None or re.fullmatch(r"[0-9a-fA-F]{64}", value) is None:
         return None
@@ -480,6 +562,12 @@ def _safe_relative_path(value: str) -> str:
 def _parent_paths(path: str) -> tuple[str, ...]:
     parts = path.split("/")
     return tuple("/".join(parts[:index]) for index in range(1, len(parts)))
+
+def _path_is_excluded(matcher: ExclusionMatcher, path: str) -> bool:
+    return matcher.is_excluded(path) or any(
+        matcher.is_excluded(parent, is_dir=True) for parent in _parent_paths(path)
+    )
+
 
 
 def _matches_scanned_entry(snapshot: HashSnapshot, entry: ScannedEntry) -> bool:

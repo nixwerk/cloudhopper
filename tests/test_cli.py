@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 from cloudhopper.executor import BackupResult
 from cloudhopper.jobs import BackupProfileStore
@@ -6,10 +7,14 @@ from cloudhopper.jobs.models import (
     BackupProfile,
     ComparisonSpec,
     DrimeDestination,
+    DrimeEndpoint,
     FilterSpec,
+    JobProfile,
+    LocalEndpoint,
     LocalSource,
+    OperationSpec,
 )
-from cloudhopper.planner import BackupPlan
+from cloudhopper.planner import BackupPlan, PlannedDeletion
 
 
 def _profile(source: Path) -> BackupProfile:
@@ -26,7 +31,12 @@ def _profile(source: Path) -> BackupProfile:
     )
 
 
-def _plan(profile: BackupProfile, *, create_segments=()) -> BackupPlan:
+def _plan(
+    profile: BackupProfile,
+    *,
+    create_segments=(),
+    deletion_candidates=(),
+) -> BackupPlan:
     return BackupPlan(
         profile=profile,
         files=(),
@@ -40,6 +50,8 @@ def _plan(profile: BackupProfile, *, create_segments=()) -> BackupPlan:
         destination_create_segments=tuple(create_segments),
         conflicts=(),
         issues=(),
+        sync=bool(deletion_candidates),
+        deletion_candidates=tuple(deletion_candidates),
     )
 
 
@@ -60,10 +72,156 @@ def test_job_validate_reports_profile_status(tmp_path, capsys):
 
     output = capsys.readouterr().out
     assert result == 0
-    assert f"Valid backup profile: {profile.name}" in output
+    assert f"Valid job profile: {profile.name}" in output
     assert f"Source: {profile.source.path}" in output
 
 
+def test_remote_account_cli_add_list_and_confirm_remove(tmp_path, capsys):
+    from cloudhopper.cli import main
+    from cloudhopper.config import load_config
+    from cloudhopper.remotes import RemoteAccountStore
+
+    prefix = ["--config", str(tmp_path / "config" / "config.toml")]
+    add_args = [
+        *prefix,
+        "remote",
+        "add",
+        "drime-work",
+        "Drime Work",
+        "--credential-ref",
+        "env:DRIME_TOKEN",
+        "--provision",
+        "ephemeral",
+    ]
+
+    assert main(add_args) == 0
+    config = load_config(prefix[1])
+    store = RemoteAccountStore(config.paths.remotes_file)
+    assert store.get("drime-work").credential_ref == "env:DRIME_TOKEN"
+
+    assert main([*prefix, "remote", "list"]) == 0
+    assert "Drime Work" in capsys.readouterr().out
+    assert main([*prefix, "remote", "remove", "drime-work"]) == 2
+    assert store.get("drime-work") is not None
+    assert main([*prefix, "remote", "remove", "drime-work", "--yes"]) == 0
+    assert store.get("drime-work") is None
+
+
+
+
+
+def test_remote_cli_test_resolves_credentials_without_displaying_them(
+    tmp_path, monkeypatch, capsys
+):
+    from cloudhopper import cli
+    from cloudhopper.config import load_config
+    from cloudhopper.remotes import RemoteAccount, RemoteAccountStore
+
+    config_path = tmp_path / "config" / "config.toml"
+    config = load_config(config_path)
+    RemoteAccountStore(config.paths.remotes_file).save(
+        RemoteAccount(
+            id="drime-work",
+            label="Drime Work",
+            provider="drime",
+            credential_ref="env:DRIME_TOKEN",
+        )
+    )
+    token = "resolved-secret-token"
+
+    class FakeResolver:
+        def __init__(self, _vaultconfig_dir):
+            pass
+
+        def resolve(self, reference):
+            assert reference == "env:DRIME_TOKEN"
+            return token
+
+    class FakeDrime:
+        async def list_workspaces(self):
+            return [SimpleNamespace(id=123, name="workspace")]
+
+    monkeypatch.setattr(cli, "CredentialResolver", FakeResolver)
+    monkeypatch.setattr(cli, "DrimeService", lambda received_token: FakeDrime())
+
+    result = cli.main(
+        ["--config", str(config_path), "remote", "test", "drime-work"]
+    )
+
+    output = capsys.readouterr().out
+    assert result == 0
+    assert "Drime account is reachable" in output
+    assert "123: workspace" in output
+    assert token not in output
+def test_job_cli_import_export_list_and_validate_v2(tmp_path, capsys):
+    from cloudhopper.cli import main
+    from cloudhopper.jobs import JobStore
+
+    source = tmp_path / "source"
+    source.mkdir()
+    profile = JobProfile(
+        schema_version=2,
+        profile_id="portable-job",
+        name="portable job",
+        left=LocalEndpoint(source),
+        right=DrimeEndpoint("drime-work", 123, "workspace", "backup"),
+        operation=OperationSpec(direction="left-to-right"),
+    )
+    external = JobStore(tmp_path / "external").save(profile)
+    config_path = tmp_path / "config" / "config.toml"
+    prefix = ["--config", str(config_path)]
+
+    assert main([*prefix, "job", "import", str(external)]) == 0
+    job_path = config_path.parent / "jobs" / "portable-job.toml"
+    assert job_path.is_file()
+    assert main([*prefix, "job", "list"]) == 0
+    assert "portable job" in capsys.readouterr().out
+    assert main([*prefix, "job", "validate", str(job_path)]) == 0
+    assert "Operation: copy left-to-right" in capsys.readouterr().out
+
+    exported = tmp_path / "exported.toml"
+    assert main([*prefix, "job", "export", str(job_path), str(exported)]) == 0
+    assert JobStore(tmp_path / "verify").load(exported) == profile
+
+
+def test_job_sync_run_requires_explicit_deletion_confirmation(tmp_path, monkeypatch):
+    from cloudhopper import cli
+    from cloudhopper.cli import main
+
+    path, profile = _save_profile(tmp_path)
+    planned = _plan(
+        profile,
+        deletion_candidates=(PlannedDeletion("old.txt", 41, 5),),
+    )
+    calls = []
+
+    async def prepare_job_plan(_path, _config):
+        return (
+            planned,
+            object(),
+            object(),
+            "resolved-token",
+            object(),
+            SimpleNamespace(id="drime-work"),
+        )
+
+    class FakeExecutor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def execute(self, received_plan, **kwargs):
+            calls.append((received_plan, kwargs))
+            return BackupResult("completed", ())
+
+    monkeypatch.setattr(cli, "_prepare_job_plan", prepare_job_plan)
+    monkeypatch.setattr(cli, "BackupExecutor", FakeExecutor)
+    monkeypatch.setattr(cli, "RcloneRunner", lambda *args: object())
+    prefix = ["--config", str(tmp_path / "config.toml")]
+
+    assert main([*prefix, "job", "run", str(path)]) == 2
+    assert calls == []
+    assert main([*prefix, "job", "run", str(path), "--confirm-deletions"]) == 0
+    assert calls[0][1]["confirm_deletions"] is True
 def test_backup_plan_is_read_only(tmp_path, monkeypatch, capsys):
     from cloudhopper import cli
     from cloudhopper.providers.drime import RemoteInventory
@@ -127,7 +285,7 @@ def test_backup_run_requires_destination_confirmation_and_uses_shared_services(
             return planned
 
     class FakeExecutor:
-        def __init__(self, drime, rclone, *, credential_resolver):
+        def __init__(self, drime, rclone, *, credential_resolver, remote_store=None):
             executor_calls.append(("init", drime, rclone, credential_resolver))
 
         async def execute(self, received_plan, **kwargs):

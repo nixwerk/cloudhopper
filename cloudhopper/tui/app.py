@@ -34,7 +34,7 @@ from cloudhopper.executor import BackupEvent, BackupExecutor, BackupResult
 from cloudhopper.jobs import (
     BackupProfileStore,
     JobStore,
-    StoredProfileSummary,
+    StoredJobSummary,
 )
 from cloudhopper.jobs.models import (
     BackupProfile,
@@ -43,6 +43,7 @@ from cloudhopper.jobs.models import (
     DrimeEndpoint,
     FilterSpec,
     JobEndpoint,
+    JobProfile,
     LocalEndpoint,
     LocalSource,
     ProfileValidationError,
@@ -66,6 +67,8 @@ from cloudhopper.tui.backup_builder import (
 )
 from cloudhopper.tui.exclusions import BackupExclusionEditor
 from cloudhopper.tui.job_builder import JobBuilder, JobBuilderStage
+from cloudhopper.tui.presentation import InputPrompt, PaneRow
+from cloudhopper.tui.theme import build_cloudhopper_style
 
 Mode = (
     Literal[
@@ -83,6 +86,7 @@ Mode = (
         "exclusion-advanced",
         "job-library",
         "backup-builder",
+        "job-plan",
     ]
     | None
 )
@@ -133,8 +137,8 @@ class CloudHopperTUI:
         self.backup_builder: BackupBuilder | None = None
         self.drime_service_factory = DrimeService
         self.backup_builder_input = ""
-        self.profile_store = BackupProfileStore()
-        self.saved_jobs: list[StoredProfileSummary] = []
+        self.profile_store = BackupProfileStore(config.paths.jobs_dir)
+        self.saved_jobs: list[StoredJobSummary] = []
         self.saved_job_index = 0
         self.job_library_input_mode: Literal["import", "export"] | None = None
         self.job_library_input = ""
@@ -159,6 +163,10 @@ class CloudHopperTUI:
         self.backup_run_loading = False
         self.credential_resolver = CredentialResolver(config.vaultconfig_dir)
         self.job_store = JobStore(config.paths.jobs_dir)
+        self.loaded_job_profile: JobProfile | None = None
+        self.editing_job_path: Path | None = None
+        self.job_delete_confirm = False
+        self.resolved_remote_tokens: dict[str, str] = {}
         self.remote_store = RemoteAccountStore(config.paths.remotes_file)
         self.remote_accounts: list[RemoteAccount] = []
         self.remote_account_statuses: dict[str, str] = {}
@@ -196,6 +204,7 @@ class CloudHopperTUI:
         self.application: Application[None] = Application(
             layout=Layout(self._window),
             key_bindings=self._bindings,
+            style=build_cloudhopper_style(color="NO_COLOR" not in os.environ),
             full_screen=True,
             mouse_support=False,
             refresh_interval=0.5,
@@ -434,14 +443,11 @@ class CloudHopperTUI:
         for index, (label, current_value) in enumerate(fields):
             value = current_value
             if self.settings_index == index:
-                if self.settings_input_field is not None:
-                    value = self.settings_input
                 lines.append(("class:selection", f"> {label}:\n"))
             else:
                 lines.append(("", f"  {label}:\n"))
+                lines.append(("", f"  {label}:\n"))
             lines.append(("", f"    {self._truncate(value, width - 8)}\n"))
-        if self.settings_input_field is not None:
-            lines.append(("class:dim", "\nEnter accepts the edit, Esc cancels it.\n"))
         return lines
 
     def _open_remote_accounts(self) -> None:
@@ -783,12 +789,20 @@ class CloudHopperTUI:
             state = self.remote_account_statuses.get(
                 account.id, "credential unavailable"
             )
-            line = f"{marker} {account.label}    Drime    {state}"
+            prefix_width = max(0, width - len(state) - 1)
+            prefix = self._truncate(
+                f"{marker} {account.label}    Drime    ", prefix_width
+            )
+            state_style = (
+                "class:warning"
+                if state == "credential unavailable"
+                else "class:success"
+                if state == "credential available"
+                else "class:muted"
+            )
+            lines.append(("class:selection" if marker == ">" else "", prefix))
             lines.append(
-                (
-                    "class:selection" if marker == ">" else "",
-                    self._truncate(line, width - 1) + "\n",
-                )
+                (state_style, self._truncate(state, width - len(prefix) - 1) + "\n")
             )
         if self.account_delete_confirm:
             lines.append(
@@ -800,17 +814,10 @@ class CloudHopperTUI:
                     ),
                 )
             )
-        if self.account_input_field == "test-password":
-            mask = "********" if self.account_input else ""
-            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
         return lines
 
     def _render_remote_account_add(self, width: int) -> list[tuple[str, str]]:
-        label_value = (
-            self.account_input
-            if self.account_input_field == "label"
-            else self.account_label
-        )
+        label_value = self.account_label
         lines: list[tuple[str, str]] = [
             ("class:title", "Add Drime Account\n"),
             ("", self._truncate(f"Account label: {label_value}", width - 1) + "\n"),
@@ -825,16 +832,13 @@ class CloudHopperTUI:
                 ]
             )
         elif self.account_stage == "environment":
-            lines.append(("", f"\nEnvironment variable name: {self.account_input}\n"))
+            lines.append(("", "\nEnvironment variable name entry\n"))
         elif self.account_stage == "token":
-            mask = "********" if self.account_input or self.account_token else ""
-            lines.append(("", f"\nDrime API token: {mask}\n"))
+            lines.append(("", "\nDrime API token entry\n"))
         elif self.account_stage == "passphrase":
-            mask = "********" if self.account_input else ""
-            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
+            lines.append(("", "\nVaultConfig passphrase entry\n"))
         elif self.account_stage == "passphrase-confirm":
-            mask = "********" if self.account_input else ""
-            lines.append(("", f"\nConfirm passphrase: {mask}\n"))
+            lines.append(("", "\nConfirm the VaultConfig passphrase\n"))
         elif self.account_stage == "testing":
             lines.append(("", "\nTesting account...\n"))
             lines.append(
@@ -843,12 +847,6 @@ class CloudHopperTUI:
                     "The credential is not shown or written to CloudHopper files.\n",
                 )
             )
-        if self.account_input_field is not None and self.account_stage not in {
-            "token",
-            "passphrase",
-            "passphrase-confirm",
-        }:
-            lines.append(("class:dim", "Enter accepts the value, Esc cancels.\n"))
         return lines
 
     def _build_remote_account_bindings(self) -> KeyBindings:  # noqa: C901
@@ -1024,6 +1022,65 @@ class CloudHopperTUI:
                 self.backup_builder = BackupBuilder(Path(self.active.location.path))
                 self.mode = "backup-builder"
                 self.status = "Backup job builder started"
+            event.app.invalidate()
+
+        @kb.add("P", filter=normal)
+        def _plan_loaded_job(event) -> None:  # type: ignore[no-untyped-def]
+            if self.loaded_job_profile is None:
+                self.status = "Load a portable job first"
+            elif self.backup_plan_loading or self.backup_run_loading:
+                return
+            else:
+                self.mode = "job-plan"
+                self.backup_plan = None
+                self.backup_result = None
+                self.job_delete_confirm = False
+                self.backup_plan_loading = True
+                self.status = "Calculating portable job plan. No files are changed."
+                event.app.create_background_task(self._create_loaded_job_plan())
+            event.app.invalidate()
+
+        job_plan_idle = Condition(
+            lambda: self.mode == "job-plan"
+            and not self.backup_plan_loading
+            and not self.backup_run_loading
+        )
+        job_delete_confirmation = Condition(
+            lambda: job_plan_idle() and self.job_delete_confirm
+        )
+
+        @kb.add("P", filter=job_plan_idle)
+        def _replan_loaded_job(event) -> None:  # type: ignore[no-untyped-def]
+            self.backup_plan = None
+            self.backup_result = None
+            self.job_delete_confirm = False
+            self.backup_plan_loading = True
+            self.status = "Recalculating portable job plan. No files are changed."
+            event.app.create_background_task(self._create_loaded_job_plan())
+            event.app.invalidate()
+
+        @kb.add("R", filter=job_plan_idle)
+        def _run_loaded_job(event) -> None:  # type: ignore[no-untyped-def]
+            self._request_loaded_job_run()
+            event.app.invalidate()
+
+        @kb.add("Y", filter=job_delete_confirmation)
+        def _confirm_job_deletions(event) -> None:  # type: ignore[no-untyped-def]
+            self._confirm_loaded_job_deletions()
+            event.app.invalidate()
+
+        @kb.add("n", filter=job_delete_confirmation)
+        def _cancel_job_deletions(event) -> None:  # type: ignore[no-untyped-def]
+            self._cancel_loaded_job_deletions()
+            event.app.invalidate()
+
+        @kb.add("escape", filter=job_plan_idle)
+        def _job_plan_back(event) -> None:  # type: ignore[no-untyped-def]
+            if self.job_delete_confirm:
+                self.job_delete_confirm = False
+                self.status = "Sync deletion cancelled; no files were changed"
+            else:
+                self.mode = None
             event.app.invalidate()
 
         @kb.add("escape", filter=builder_mode)
@@ -1245,6 +1302,10 @@ class CloudHopperTUI:
         @kb.add("enter", filter=library_idle)
         def _load_selected_job(event) -> None:  # type: ignore[no-untyped-def]
             self._load_selected_saved_job()
+            if self.loaded_job_profile is not None:
+                for pane in (self.left, self.right):
+                    if isinstance(pane.endpoint, (LocalEndpoint, RcloneEndpoint)):
+                        event.app.create_background_task(self._load(pane))
             event.app.invalidate()
 
         @kb.add("i", filter=library_idle)
@@ -1261,6 +1322,11 @@ class CloudHopperTUI:
             self.status = "Enter a path for the exported TOML profile"
             event.app.invalidate()
 
+
+        @kb.add("E", filter=library_idle)
+        def _edit_saved_job(event) -> None:  # type: ignore[no-untyped-def]
+            self._edit_selected_saved_job()
+            event.app.invalidate()
         @kb.add("d", filter=library_idle)
         def _remove_saved_job(event) -> None:  # type: ignore[no-untyped-def]
             self._remove_selected_saved_job()
@@ -1321,41 +1387,199 @@ class CloudHopperTUI:
         self.status = f"Saved backup profile to {path}"
 
     def _refresh_saved_jobs(self) -> None:
-        self.saved_jobs = self.profile_store.list()
+        self._load_remote_accounts()
+        self.saved_jobs = self.job_store.list(accounts=self.remote_accounts)
         self.saved_job_index = min(
             self.saved_job_index, max(0, len(self.saved_jobs) - 1)
         )
 
-    def _selected_saved_job(self) -> StoredProfileSummary | None:
+    def _selected_saved_job(self) -> StoredJobSummary | None:
         if not self.saved_jobs:
             return None
         self.saved_job_index = min(self.saved_job_index, len(self.saved_jobs) - 1)
         return self.saved_jobs[self.saved_job_index]
 
+    def _legacy_saved_profile(self, path: Path) -> BackupProfile | None:
+        try:
+            return self.profile_store.load(path)
+        except ProfileValidationError:
+            return None
+
     def _load_selected_saved_job(self) -> None:
         summary = self._selected_saved_job()
+        self.loaded_job_profile = None
         if summary is None:
-            self.status = "No saved backup jobs"
+            self.status = "No saved jobs"
             return
         try:
-            profile = self.profile_store.load(summary.path)
+            legacy_profile = self._legacy_saved_profile(summary.path)
+            if legacy_profile is not None and not summary.needs_rebind:
+                self.backup_builder = BackupBuilder.from_profile(legacy_profile)
+                self.backup_plan = None
+                self.backup_result = None
+                self.mode = "backup-builder"
+                self.status = (
+                    f"Loaded {legacy_profile.name}. Review it before running; "
+                    "no transfer started"
+                )
+                return
+            profile = self.job_store.load(
+                summary.path, accounts=self.remote_accounts
+            )
         except (OSError, ProfileValidationError) as exc:
             self.status = f"Could not load saved job: {exc}"
             return
-        self.backup_builder = BackupBuilder.from_profile(profile)
+        self.loaded_job_profile = profile
+        self.backup_builder = None
         self.backup_plan = None
         self.backup_result = None
-        self.mode = "backup-builder"
+        self._restore_job_panes(profile)
+        self.active_index = 0 if profile.operation.source_side == "left" else 1
+        self.mode = None
         self.status = (
-            f"Loaded {profile.name}. Review it before running; " "no transfer started"
+            f"Loaded {profile.name}. {self._job_readiness(profile)} "
+            "No transfer started. Press P to plan."
         )
 
-    def _import_saved_job(self, source: Path) -> None:
+    def _edit_selected_saved_job(self) -> None:
+        summary = self._selected_saved_job()
+        if summary is None:
+            self.status = "No saved jobs to edit"
+            return
+        self._load_remote_accounts()
         try:
-            profile = self.profile_store.import_file(source)
-            destination = self.profile_store.save(profile)
+            profile = self.job_store.load(summary.path, accounts=self.remote_accounts)
+        except (OSError, ProfileValidationError) as exc:
+            self.status = f"Could not edit saved job: {exc}"
+            return
+        self.loaded_job_profile = profile
+        self._restore_job_panes(profile)
+        self.job_builder = JobBuilder(
+            profile.left,
+            profile.right,
+            profile_id=profile.profile_id,
+            name=profile.name,
+            operation=profile.operation,
+            exclude_rules=list(profile.filters.exclude),
+            comparison=profile.comparison,
+            transfers=profile.rclone.transfers,
+            checkers=profile.rclone.checkers,
+        )
+        self.editing_job_path = summary.path
+        self.job_builder_index = 0
+        self.job_builder_input_field = "name"
+        self.job_builder_input = profile.name
+        self.mode = "job-builder"
+        self.status = f"Editing {profile.name}. S saves changes."
+
+    def _restore_job_panes(self, profile: JobProfile) -> None:
+        for side, endpoint in (("left", profile.left), ("right", profile.right)):
+            pane = self.left if side == "left" else self.right
+            if isinstance(endpoint, LocalEndpoint):
+                self._set_pane_endpoint(pane, endpoint, Location.local(endpoint.path))
+            elif isinstance(endpoint, RcloneEndpoint):
+                self._set_pane_endpoint(
+                    pane,
+                    endpoint,
+                    Location.remote_path(endpoint.remote, endpoint.path),
+                )
+            elif isinstance(endpoint, DrimeEndpoint):
+                account = next(
+                    (
+                        item
+                        for item in self.remote_accounts
+                        if item.id == endpoint.account_id
+                    ),
+                    None,
+                )
+                remote = (
+                    account.rclone_name
+                    if account is not None and account.rclone_name
+                    else RcloneRemoteProvisioner.remote_name(endpoint.account_id)
+                )
+                self._set_pane_endpoint(
+                    pane,
+                    endpoint,
+                    Location.remote_path(remote, endpoint.path),
+                )
+            else:
+                pane.endpoint = endpoint
+                pane.entries = []
+                pane.cursor = 0
+                pane.marked.clear()
+                pane.rclone_env = None
+                pane.error = None
+
+    def _job_readiness(self, profile: JobProfile) -> str:
+        for side, endpoint in (("left", profile.left), ("right", profile.right)):
+            label = side.title()
+            if isinstance(endpoint, UnboundLegacyDrimeEndpoint):
+                return (
+                    f"{label} endpoint needs rebinding. "
+                    "Select that pane and press E."
+                )
+            if isinstance(endpoint, LocalEndpoint) and not endpoint.path.is_dir():
+                is_creatable_destination = (
+                    side == profile.operation.destination_side
+                    and profile.operation.create_destination
+                    and endpoint.path.parent.is_dir()
+                )
+                if not is_creatable_destination:
+                    return (
+                        f"{label} directory is unavailable: {endpoint.path}. "
+                        "Select that pane and press E to choose a replacement."
+                    )
+            if (
+                isinstance(endpoint, RcloneEndpoint)
+                and self.known_remotes
+                and endpoint.remote not in self.known_remotes
+            ):
+                return (
+                    f"{label} rclone remote {endpoint.remote!r} is unavailable. "
+                    "Select that pane and press E to reconfigure it."
+                )
+            if isinstance(endpoint, DrimeEndpoint):
+                pane = self.left if side == "left" else self.right
+                if pane.endpoint == endpoint and pane.rclone_env is not None:
+                    continue
+                account = next(
+                    (
+                        item
+                        for item in self.remote_accounts
+                        if item.id == endpoint.account_id
+                    ),
+                    None,
+                )
+                if account is None:
+                    return (
+                        f"{label} Drime account {endpoint.account_id!r} is missing. "
+                        "Press A to add it, then E to reconfigure the endpoint."
+                    )
+                try:
+                    self.credential_resolver.resolve(account.credential_ref)
+                except CredentialResolutionError:
+                    return (
+                        f"{label} Drime credentials are unavailable. Press A to update "
+                        "the account, then E to reconnect the endpoint."
+                    )
+        return "Both endpoints are ready for review."
+
+    def _import_saved_job(self, source: Path) -> None:
+        self._load_remote_accounts()
+        try:
+            profile = self.job_store.import_file(
+                source, accounts=self.remote_accounts
+            )
+            if any(
+                isinstance(endpoint, UnboundLegacyDrimeEndpoint)
+                for endpoint in (profile.left, profile.right)
+            ):
+                legacy_profile = self.profile_store.import_file(source)
+                destination = self.profile_store.save(legacy_profile)
+            else:
+                destination = self.job_store.save(profile)
         except (OSError, FileExistsError, ProfileValidationError) as exc:
-            self.status = f"Could not import backup profile: {exc}"
+            self.status = f"Could not import job: {exc}"
             return
         self._refresh_saved_jobs()
         self.status = f"Imported {profile.name} to {destination}; it was not run"
@@ -1363,20 +1587,28 @@ class CloudHopperTUI:
     def _export_selected_saved_job(self, target: Path) -> None:
         summary = self._selected_saved_job()
         if summary is None:
-            self.status = "Select a saved backup job to export"
+            self.status = "Select a saved job to export"
             return
         try:
-            profile = self.profile_store.load(summary.path)
-            destination = self.profile_store.export_file(profile, target)
+            legacy_profile = self._legacy_saved_profile(summary.path)
+            if legacy_profile is not None:
+                destination = self.profile_store.export_file(legacy_profile, target)
+                name = legacy_profile.name
+            else:
+                profile = self.job_store.load(
+                    summary.path, accounts=self.remote_accounts
+                )
+                destination = self.job_store.export_file(profile, target)
+                name = profile.name
         except (OSError, FileExistsError, ProfileValidationError) as exc:
-            self.status = f"Could not export backup profile: {exc}"
+            self.status = f"Could not export job: {exc}"
             return
-        self.status = f"Exported {profile.name} to {destination}"
+        self.status = f"Exported {name} to {destination}"
 
     def _remove_selected_saved_job(self) -> None:
         summary = self._selected_saved_job()
         if summary is None:
-            self.status = "Select a saved backup job to remove"
+            self.status = "Select a saved job to remove"
             return
         try:
             summary.path.unlink()
@@ -1391,14 +1623,26 @@ class CloudHopperTUI:
     async def _revalidate_selected_saved_job(self) -> None:
         summary = self._selected_saved_job()
         if summary is None:
-            self.status = "Select a saved backup job to revalidate"
+            self.status = "Select a saved job to revalidate"
             return
         try:
-            profile = self.profile_store.load(summary.path)
+            legacy_profile = self._legacy_saved_profile(summary.path)
+            if legacy_profile is None:
+                profile = self.job_store.load(
+                    summary.path, accounts=self.remote_accounts
+                )
+                readiness = self._job_readiness(profile)
+                if readiness == "Both endpoints are ready for review.":
+                    self.status = f"Revalidated {profile.name}; nothing was changed"
+                else:
+                    self.status = f"Job {profile.name}: {readiness}"
+                self.application.invalidate()
+                return
         except (OSError, ProfileValidationError) as exc:
-            self.status = f"Could not read saved profile: {exc}"
+            self.status = f"Could not read saved job: {exc}"
             self.application.invalidate()
             return
+        profile = legacy_profile
         if not profile.source.path.is_dir():
             self.status = f"Source directory is unavailable: {profile.source.path}"
             self.application.invalidate()
@@ -1431,7 +1675,7 @@ class CloudHopperTUI:
     def _render_job_library(self, width: int) -> list[tuple[str, str]]:
         lines: list[tuple[str, str]] = []
         if not self.saved_jobs:
-            lines.append(("class:dim", " No saved backup jobs\n"))
+            lines.append(("class:dim", " No saved jobs\n"))
         for index, summary in enumerate(self.saved_jobs):
             marker = ">" if index == self.saved_job_index else " "
             style = "class:selection" if index == self.saved_job_index else ""
@@ -1439,40 +1683,45 @@ class CloudHopperTUI:
                 (style, self._truncate(f"{marker} {summary.name}", width - 2) + "\n")
             )
             if summary.error is not None:
-                detail = f"    Invalid profile: {summary.error}"
-                lines.append(("class:dim", self._truncate(detail, width - 2) + "\n"))
+                detail = f"    Invalid job: {summary.error}"
+                lines.append(
+                    ("class:warning", self._truncate(detail, width - 2) + "\n")
+                )
+                continue
+            legacy_profile = self._legacy_saved_profile(summary.path)
+            if legacy_profile is not None:
+                details = (
+                    f"    Source: {legacy_profile.source.path}",
+                    f"    Destination: Drime:{legacy_profile.destination.path}",
+                )
             else:
-                source_line = f"    Source: {summary.source_path}"
-                destination_line = f"    Destination: Drime:{summary.destination_path}"
-                lines.append(
-                    ("class:dim", self._truncate(source_line, width - 2) + "\n")
-                )
-                lines.append(
-                    (
-                        "class:dim",
-                        self._truncate(destination_line, width - 2) + "\n",
+                try:
+                    profile = self.job_store.load(
+                        summary.path, accounts=self.remote_accounts
                     )
+                except (OSError, ProfileValidationError) as exc:
+                    lines.append(
+                        (
+                            "class:warning",
+                            self._truncate(f"    Invalid job: {exc}", width - 2) + "\n",
+                        )
+                    )
+                    continue
+                details = (
+                    f"    Left: {self._format_job_endpoint(profile.left)}",
+                    f"    Right: {self._format_job_endpoint(profile.right)}",
                 )
-        if self.job_library_input_mode is not None:
-            label = (
-                "Import TOML path"
-                if self.job_library_input_mode == "import"
-                else "Export TOML path"
-            )
-            lines.append(
-                (
-                    "class:status",
-                    self._truncate(f"{label}: {self.job_library_input}", width - 2)
-                    + "\n",
-                )
-            )
+            for detail in details:
+                lines.append(("class:dim", self._truncate(detail, width - 2) + "\n"))
+            if summary.needs_rebind:
+                lines.append(("class:warning", "    Endpoint rebind required\n"))
         help_text = (
             "Enter load | i import | e export | r revalidate | "
             "d remove local | Esc back\n"
         )
-        lines.append(("class:dim", help_text))
+        if self.job_library_input_mode is None:
+            lines.append(("class:dim", help_text))
         return lines
-
     async def _connect_backup_builder(self) -> None:
         builder = self.backup_builder
         if builder is None:
@@ -1600,6 +1849,164 @@ class CloudHopperTUI:
             self.backup_plan_loading = False
             self.application.invalidate()
 
+    def _loaded_job_account_and_token(
+        self, profile: JobProfile
+    ) -> tuple[RemoteAccount, str, DrimeEndpoint]:
+        if not isinstance(profile.source_endpoint, LocalEndpoint) or not isinstance(
+            profile.destination_endpoint, DrimeEndpoint
+        ):
+            raise ProfileValidationError(
+                "TUI planning requires a local source and Drime destination"
+            )
+        account = self.remote_store.get(profile.destination_endpoint.account_id)
+        if account is None:
+            raise RemoteRegistryError(
+                f"Drime account {profile.destination_endpoint.account_id!r} is missing"
+            )
+        token = self.resolved_remote_tokens.get(account.id)
+        if token is None:
+            token = self.credential_resolver.resolve(account.credential_ref)
+        return account, token, profile.destination_endpoint
+
+
+    def _request_loaded_job_run(self) -> None:
+        plan = self.backup_plan
+        if plan is None:
+            self.status = "Calculate a plan before running this job"
+        elif not plan.can_run:
+            self.status = "Run blocked: resolve conflicts or incomplete scan issues"
+        elif plan.deletion_candidates:
+            self.job_delete_confirm = True
+            self.status = (
+                f"Sync will move {len(plan.deletion_candidates)} reviewed files to "
+                "Drime trash. Y confirms; n cancels."
+            )
+        else:
+            self.application.create_background_task(self._execute_loaded_job())
+
+    def _confirm_loaded_job_deletions(self) -> None:
+        if self.job_delete_confirm:
+            self.job_delete_confirm = False
+            self.application.create_background_task(self._execute_loaded_job())
+
+    def _cancel_loaded_job_deletions(self) -> None:
+        self.job_delete_confirm = False
+        self.status = "Sync deletion cancelled; no files were changed"
+
+    async def _prepare_loaded_job_endpoint(
+        self,
+        profile: JobProfile,
+        account: RemoteAccount,
+        endpoint: DrimeEndpoint,
+        token: str,
+    ) -> str | None:
+        provision = account.provision or self.config.rclone.provision
+        remote = await RcloneRemoteProvisioner(self.rclone).provision_endpoint(
+            endpoint, token, provision=provision
+        )
+        pane = (
+            self.left
+            if profile.operation.destination_side == "left"
+            else self.right
+        )
+        self._set_pane_endpoint(
+            pane,
+            endpoint,
+            Location.remote_path(remote.name, endpoint.path),
+            rclone_env=remote.extra_env,
+        )
+        self.resolved_remote_tokens[account.id] = token
+        return remote.warning
+
+    async def _create_loaded_job_plan(self) -> None:
+        profile = self.loaded_job_profile
+        if profile is None:
+            self.status = "No portable job is loaded"
+            self.backup_plan_loading = False
+            self.application.invalidate()
+            return
+        try:
+            account, token, endpoint = self._loaded_job_account_and_token(profile)
+            warning = await self._prepare_loaded_job_endpoint(
+                profile, account, endpoint, token
+            )
+            service = self.drime_service_factory(token)
+            plan = await BackupPlanner(service).plan(
+                profile,
+                provision=account.provision or self.config.rclone.provision,
+            )
+        except (
+            CloudHopperError,
+            CredentialResolutionError,
+            ProfileValidationError,
+            RemoteRegistryError,
+            OSError,
+        ) as exc:
+            self.status = f"Could not plan portable job: {exc}"
+        else:
+            self.backup_plan = plan
+            self.backup_result = None
+            self.status = (
+                f"Plan ready. Press R to run. Delete candidates: "
+                f"{len(plan.deletion_candidates)}"
+            )
+            if warning:
+                self.status += f" ({warning})"
+        finally:
+            self.backup_plan_loading = False
+            self.application.invalidate()
+
+    async def _execute_loaded_job(self) -> None:
+        profile = self.loaded_job_profile
+        plan = self.backup_plan
+        if profile is None or plan is None:
+            self.status = "No portable job plan is ready"
+            self.application.invalidate()
+            return
+        if not plan.can_run:
+            self.status = "Run blocked: resolve conflicts or incomplete scan issues"
+            self.application.invalidate()
+            return
+        self.backup_run_loading = True
+        self.backup_result = None
+        self.status = "Running portable job..."
+        self.application.invalidate()
+        try:
+            account, token, endpoint = self._loaded_job_account_and_token(profile)
+            await self._prepare_loaded_job_endpoint(
+                profile, account, endpoint, token
+            )
+            executor = BackupExecutor(
+                self.drime_service_factory(token),
+                self.rclone,
+                credential_resolver=self.credential_resolver,
+                remote_store=self.remote_store,
+            )
+            result = await executor.execute(
+                plan,
+                create_destination=profile.operation.create_destination,
+                resolved_token=token,
+                account_id=account.id,
+                confirm_deletions=True,
+                on_event=self._on_backup_event,
+            )
+        except (
+            CloudHopperError,
+            CredentialResolutionError,
+            ProfileValidationError,
+            RemoteRegistryError,
+            OSError,
+        ) as exc:
+            self.status = f"Portable job failed: {exc}"
+        else:
+            self.backup_result = result
+            self.status = f"Portable job {result.status}"
+            if result.warnings:
+                self.status += f" ({len(result.warnings)} warning(s))"
+        finally:
+            self.backup_run_loading = False
+            self.application.invalidate()
+
     async def _execute_backup_plan(self) -> None:
         builder = self.backup_builder
         plan = self.backup_plan
@@ -1621,18 +2028,29 @@ class CloudHopperTUI:
         self.backup_result = None
         self.application.invalidate()
         try:
+            account = self.remote_store.find_by_credential_ref(
+                builder.credential_ref
+            )
             executor = BackupExecutor(
                 builder.drime_service,
                 self.rclone,
                 credential_resolver=self.credential_resolver,
+                remote_store=self.remote_store,
             )
             result = await executor.execute(
                 plan,
                 create_destination=True,
                 resolved_token=builder.resolved_token,
+                account_id=account.id if account is not None else None,
                 on_event=self._on_backup_event,
             )
-        except (CloudHopperError, BackupBuilderError, ProfileValidationError) as exc:
+        except (
+            CloudHopperError,
+            BackupBuilderError,
+            ProfileValidationError,
+            RemoteRegistryError,
+            OSError,
+        ) as exc:
             self.status = f"Backup failed: {exc}"
         else:
             self.backup_result = result
@@ -1922,7 +2340,16 @@ class CloudHopperTUI:
         side = self.endpoint_target_side
         self.mode = None
         self._clear_endpoint_selection()
-        self.status = f"Set {side} pane endpoint to {location.display}"
+        if self.loaded_job_profile is not None:
+            self.loaded_job_profile = (
+                replace(self.loaded_job_profile, left=endpoint)
+                if side == "left"
+                else replace(self.loaded_job_profile, right=endpoint)
+            )
+            readiness = self._job_readiness(self.loaded_job_profile)
+            self.status = f"Set {side} pane endpoint. {readiness}"
+        else:
+            self.status = f"Set {side} pane endpoint to {location.display}"
         return pane
 
     async def _finish_drime_endpoint(self) -> None:
@@ -1955,7 +2382,7 @@ class CloudHopperTUI:
         self.application.invalidate()
         try:
             provisioned = await RcloneRemoteProvisioner(self.rclone).provision(
-                profile, token
+                profile, token, account_id=account.id
             )
         except Exception:  # noqa: BLE001
             self.endpoint_stage = "folder-list"
@@ -1968,6 +2395,7 @@ class CloudHopperTUI:
             workspace_name=workspace.name,
             path=path,
         )
+        self.resolved_remote_tokens[account.id] = token
         location = Location.remote_path(provisioned.name, path)
         warning = f" {provisioned.warning}" if provisioned.warning else ""
         pane = self._assign_selected_endpoint(
@@ -1993,7 +2421,7 @@ class CloudHopperTUI:
                 lines.append((style, f"{marker} {choice}\n"))
         elif self.endpoint_stage == "local-path":
             lines.append(("", "\nLocal directory path:\n"))
-            lines.append(("", f"  {self._truncate(self.endpoint_input, width - 4)}\n"))
+            lines.append(("", "  Enter a local path in the input block.\n"))
         elif self.endpoint_stage == "rclone-loading":
             lines.append(("", "\nLoading configured rclone remotes...\n"))
         elif self.endpoint_stage == "rclone-list":
@@ -2004,7 +2432,7 @@ class CloudHopperTUI:
                 lines.append((style, f"{marker} {remote}:\n"))
         elif self.endpoint_stage == "rclone-path":
             lines.append(("", f"\nrclone path on {self.endpoint_remote}:\n"))
-            lines.append(("", f"  {self._truncate(self.endpoint_input, width - 4)}\n"))
+            lines.append(("", "Enter a remote path in the input block.\n"))
         elif self.endpoint_stage == "account-list":
             lines.append(("", "\nCloudHopper Drime accounts:\n"))
             for index, account in enumerate(self.endpoint_accounts):
@@ -2018,8 +2446,7 @@ class CloudHopperTUI:
         elif self.endpoint_stage == "account-connecting":
             lines.append(("", "\nConnecting to Drime and loading workspaces...\n"))
         elif self.endpoint_stage == "account-password":
-            mask = "********" if self.endpoint_input else ""
-            lines.append(("", f"\nVaultConfig passphrase: {mask}\n"))
+            lines.append(("", "\nVaultConfig passphrase required.\n"))
         elif self.endpoint_stage == "workspace-list":
             builder = self.endpoint_builder
             workspaces = builder.workspace_refs if builder is not None else []
@@ -2189,7 +2616,9 @@ class CloudHopperTUI:
             builder.set_mode(("copy", "sync")[self.job_builder_index])
             builder.stage = JobBuilderStage.DIRECTION
             self.job_builder_index = 0
-            self.status = "Choose the direction"
+            self.job_builder_index = int(
+                builder.operation.direction == "right-to-left"
+            )
         elif builder.stage is JobBuilderStage.DIRECTION:
             builder.set_direction(
                 ("left-to-right", "right-to-left")[self.job_builder_index]
@@ -2246,7 +2675,7 @@ class CloudHopperTUI:
                 return
             builder.name = name
             builder.stage = JobBuilderStage.OPERATION
-            self.job_builder_index = 0
+            self.job_builder_index = int(builder.operation.mode == "sync")
             self.job_builder_input_field = None
             self.job_builder_input = ""
             self.status = "Choose copy or sync"
@@ -2331,19 +2760,24 @@ class CloudHopperTUI:
         self.status = "Exclusions retained. Review transfer options."
 
     def _cancel_job_builder(self) -> None:
+        editing = self.editing_job_path is not None
         self.job_builder = None
         self.job_builder_input_field = None
         self.job_builder_input = ""
+        self.editing_job_path = None
         self.mode = None
-        self.status = "Job creation cancelled"
+        self.status = "Job editing cancelled" if editing else "Job creation cancelled"
 
     def _save_job_builder(self) -> None:
         builder = self.job_builder
         if builder is None:
             return
+        target = self.editing_job_path
         try:
             profile = builder.build_profile()
-            path = self.job_store.save(profile)
+            path = self.job_store.save(
+                profile, target, overwrite=target is not None
+            )
         except FileExistsError:
             self.status = "A job with this file name already exists"
             return
@@ -2353,8 +2787,12 @@ class CloudHopperTUI:
         self.job_builder = None
         self.job_builder_input_field = None
         self.job_builder_input = ""
+        self.editing_job_path = None
+        self.loaded_job_profile = profile
         self.mode = None
-        self.status = f"Saved job {profile.name} to {path}"
+        self._refresh_saved_jobs()
+        action = "Updated" if target is not None else "Saved"
+        self.status = f"{action} job {profile.name} to {path}"
 
     def _format_job_endpoint(self, endpoint: JobEndpoint) -> str:
         if isinstance(endpoint, LocalEndpoint):
@@ -2378,17 +2816,14 @@ class CloudHopperTUI:
             return [("class:dim", "No job is being edited.\n")]
         left = self._format_job_endpoint(builder.left)
         right = self._format_job_endpoint(builder.right)
+        action = "Edit" if self.editing_job_path is not None else "Create"
         lines: list[tuple[str, str]] = [
-            ("class:title", f"Create Job, {builder.stage.value}\n"),
+            ("class:title", f"{action} Job, {builder.stage.value}\n"),
             ("", f"Left:  {self._truncate(left, width - 8)}\n"),
             ("", f"Right: {self._truncate(right, width - 8)}\n"),
         ]
         if builder.stage is JobBuilderStage.NAME:
-            name = (
-                self.job_builder_input
-                if self.job_builder_input_field == "name"
-                else builder.name
-            )
+            name = builder.name
             lines.append(("", f"\nName: {self._truncate(name, width - 8)}\n"))
         elif builder.stage is JobBuilderStage.OPERATION:
             lines.append(("", f"\nName: {builder.name}\nOperation:\n"))
@@ -2415,8 +2850,6 @@ class CloudHopperTUI:
                 lines.append(
                     ("class:dim", "Remote source. Use a to add or d to remove.\n")
                 )
-            if self.job_builder_input_field == "exclude":
-                lines.append(("", f"Pattern: {self.job_builder_input}\n"))
             if not builder.exclude_rules:
                 lines.append(("", "No exclusion patterns.\n"))
             for index, pattern in enumerate(builder.exclude_rules):
@@ -2445,10 +2878,6 @@ class CloudHopperTUI:
             lines.append(("", "\nTransfer options:\n"))
             for index, (label, value) in enumerate(options):
                 marker = ">" if index == self.job_builder_index else " "
-                if index >= 3 and self.job_builder_input_field == (
-                    "transfers" if index == 3 else "checkers"
-                ):
-                    value = self.job_builder_input
                 style = "class:selection" if marker == ">" else ""
                 lines.append((style, f"{marker} {label}: {value}\n"))
         elif builder.stage is JobBuilderStage.REVIEW:
@@ -3137,21 +3566,284 @@ class CloudHopperTUI:
         self.status = text[-180:]
         self.application.invalidate()
 
+    def _active_input_prompt(self) -> InputPrompt | None:
+        if self.mode == "go":
+            return InputPrompt(
+                label="Go to location",
+                value=self.go_buffer,
+                placeholder="<local path or remote:path>",
+                enter_action="open",
+                hint="Enter opens this location",
+            )
+
+        if self.mode == "settings" and self.settings_input_field is not None:
+            label, placeholder = {
+                "rclone-executable": ("rclone executable", "<path to rclone>"),
+                "rclone-config": ("rclone config path", "<optional config path>"),
+                "vaultconfig-dir": (
+                    "VaultConfig directory",
+                    "<VaultConfig directory>",
+                ),
+            }[self.settings_input_field]
+            return InputPrompt(
+                label=label,
+                value=self.settings_input,
+                placeholder=placeholder,
+                enter_action="accept",
+                hint="Enter accepts · Esc cancels",
+            )
+
+        if (
+            self.mode in {"remote-accounts", "remote-account-add"}
+            and self.account_input_field is not None
+        ):
+            label, secret, placeholder, enter_action, hint = {
+                "label": (
+                    "Account label",
+                    False,
+                    "<account label>",
+                    "continue",
+                    "Enter continues · Esc cancels",
+                ),
+                "env-name": (
+                    "Environment variable name",
+                    False,
+                    "<VARIABLE_NAME>",
+                    "continue",
+                    "Enter continues · Esc cancels",
+                ),
+                "token": (
+                    "Drime API token",
+                    True,
+                    "",
+                    "continue",
+                    "Secret input is not displayed",
+                ),
+                "passphrase": (
+                    "VaultConfig passphrase",
+                    True,
+                    "",
+                    "continue",
+                    "Secret input is not displayed",
+                ),
+                "passphrase-confirm": (
+                    "Confirm passphrase",
+                    True,
+                    "",
+                    "continue",
+                    "Secret input is not displayed",
+                ),
+                "test-password": (
+                    "VaultConfig passphrase",
+                    True,
+                    "",
+                    "test",
+                    "Secret input is not displayed",
+                ),
+            }[self.account_input_field]
+            return InputPrompt(
+                label=label,
+                value=self.account_input,
+                secret=secret,
+                placeholder=placeholder,
+                enter_action=enter_action,
+                hint=hint,
+            )
+
+        if self.mode == "endpoint-select" and self.endpoint_input_field is not None:
+            label, secret, placeholder, enter_action, hint = {
+                "local-path": (
+                    "Local directory path",
+                    False,
+                    "<directory>",
+                    "select",
+                    "Enter selects this directory · Esc cancels",
+                ),
+                "rclone-path": (
+                    "rclone path",
+                    False,
+                    "<remote path, blank for root>",
+                    "select",
+                    "Enter selects this path · Esc cancels",
+                ),
+                "vault-password": (
+                    "VaultConfig passphrase",
+                    True,
+                    "",
+                    "connect",
+                    "Secret input is not displayed",
+                ),
+            }[self.endpoint_input_field]
+            return InputPrompt(
+                label=label,
+                value=self.endpoint_input,
+                secret=secret,
+                placeholder=placeholder,
+                enter_action=enter_action,
+                hint=hint,
+            )
+
+        if self.mode == "job-library" and self.job_library_input_mode is not None:
+            importing = self.job_library_input_mode == "import"
+            return InputPrompt(
+                label="Import TOML path" if importing else "Export TOML path",
+                value=self.job_library_input,
+                placeholder="<path/to/job.toml>",
+                enter_action="import" if importing else "export",
+                hint="Enter accepts this path · Esc cancels",
+            )
+
+        if self.mode == "job-builder" and self.job_builder_input_field is not None:
+            label, placeholder, enter_action = {
+                "name": ("Job name", "<job name>", "continue"),
+                "exclude": ("Exclusion pattern", "<pattern>", "add"),
+                "transfers": ("rclone transfers", "<blank = default>", "accept"),
+                "checkers": ("rclone checkers", "<blank = default>", "accept"),
+            }[self.job_builder_input_field]
+            return InputPrompt(
+                label=label,
+                value=self.job_builder_input,
+                placeholder=placeholder,
+                enter_action=enter_action,
+                hint="Enter accepts · Esc cancels",
+            )
+
+        if self.mode == "backup-builder" and self.backup_builder is not None:
+            if self.backup_builder_path_input:
+                return InputPrompt(
+                    label="Destination path",
+                    value=self.backup_builder_input,
+                    placeholder="<destination path>",
+                    enter_action="preview path",
+                    hint="Enter previews this path · Esc cancels",
+                )
+            if self.backup_builder.stage is BackupBuilderStage.CREDENTIAL:
+                return InputPrompt(
+                    label="Credential reference",
+                    value=self.backup_builder_input,
+                    placeholder="env:NAME or vaultconfig:PROFILE:KEY",
+                    enter_action="connect",
+                    hint="Enter connects · Esc cancels",
+                )
+
+        if self.mode == "exclusion-advanced" and self.exclusion_editor is not None:
+            return InputPrompt(
+                label="Ignore pattern",
+                value=self.exclusion_editor.advanced_buffer,
+                placeholder="<pattern>",
+                enter_action="add rule",
+                hint="Enter adds rule · Esc cancels",
+            )
+        return None
+
+    def _mode_label(self) -> str:
+        if self._active_input_prompt() is not None:
+            return "INPUT"
+        labels = {
+            None: "BROWSE",
+            "go": "GO",
+            "confirm": "CONFIRM",
+            "help": "HELP",
+            "settings": "SETTINGS",
+            "remote-accounts": "ACCOUNTS",
+            "remote-account-add": "ACCOUNTS",
+            "endpoint-select": "ENDPOINT",
+            "job-builder": "JOB",
+            "transfer": "TRANSFER",
+            "exclusions": "EXCLUSIONS",
+            "exclusion-manager": "EXCLUSIONS",
+            "exclusion-advanced": "EXCLUSIONS",
+            "job-library": "JOBS",
+            "backup-builder": "BACKUP",
+            "job-plan": "JOB PLAN",
+        }
+        return labels.get(self.mode, "BROWSE")
+
+    def _header_fragments(self, width: int) -> list[tuple[str, str]]:
+        mode_label = self._mode_label()
+        input_active = mode_label == "INPUT"
+        badge = f"[{mode_label}]"
+        badge_style = "class:mode-input" if input_active else "class:mode-badge"
+        title = f" CloudHopper {__version__}"
+        if width <= len(badge) + 1:
+            return [(badge_style, self._truncate(badge, width) + "\n")]
+
+        title = self._truncate(title, width - len(badge) - 1)
+        spacer = " " * max(1, width - len(title) - len(badge))
+        return [
+            ("class:app-title", title),
+            ("", spacer),
+            (badge_style, badge),
+            ("", "\n"),
+        ]
+
+    def _fit_input_shortcut_help(self, prompt: InputPrompt, width: int) -> str:
+        items = [
+            f"[Enter] {prompt.enter_action}",
+            "[Esc] cancel",
+            "[Backspace] delete",
+        ]
+        while items and len("  ".join(items)) > width:
+            items.pop()
+        return f"{'  '.join(items)}\n" if items else ""
+
+    def _fit_shortcut_help(self, key_help: str, width: int) -> str:
+        items = [item.strip() for item in key_help.strip().split("|") if item.strip()]
+        while items and len(" | ".join(items)) > width:
+            items.pop()
+        return f"{' | '.join(items)}\n" if items else ""
+
+    def _status_fragments(self, width: int) -> list[tuple[str, str]]:
+        prefix = self._truncate(" STATUS  ", width)
+        status = self._truncate(self.status, max(0, width - len(prefix)))
+        return [("class:status", (prefix + status).ljust(width))]
+
+    def _render_input_prompt(self, width: int) -> list[tuple[str, str]]:
+        prompt = self._active_input_prompt()
+        if prompt is None:
+            return []
+
+        value = "********" if prompt.secret and prompt.value else prompt.value
+        display_value = self._truncate_input(
+            value or prompt.placeholder, max(0, width - 3)
+        )
+        value_style = "class:input-field" if value else "class:input-hint"
+        fragments = [
+            ("class:input-border", "╭─ "),
+            ("class:input-label", "INPUT"),
+            ("class:input-border", " · "),
+            ("class:input-label", prompt.label),
+            ("class:input-border", "\n│ "),
+            (value_style, display_value),
+            ("class:input-caret", "▌"),
+            ("class:input-border", "\n╰─ "),
+        ]
+        if prompt.hint:
+            fragments.append(("class:input-hint", prompt.hint))
+        fragments.append(("class:input-border", "\n"))
+        return fragments
+
+    def _finish_render(
+        self, fragments: list[tuple[str, str]], key_help: str, width: int
+    ) -> FormattedText:
+        fragments.extend(self._render_input_prompt(width))
+        fragments.append(("class:separator", "─" * max(1, width) + "\n"))
+        prompt = self._active_input_prompt()
+        shortcut_help = (
+            self._fit_input_shortcut_help(prompt, width - 1)
+            if prompt is not None
+            else self._fit_shortcut_help(key_help, width - 1)
+        )
+        if shortcut_help:
+            fragments.append(("", shortcut_help))
+        fragments.extend(self._status_fragments(width))
+        return FormattedText(fragments)
+
     def _render(self) -> FormattedText:  # noqa: C901
         width = shutil.get_terminal_size((100, 24)).columns
         narrow = width < 90
-        fragments: list[tuple[str, str]] = []
-        fragments.append(("class:title", f" CloudHopper {__version__}  "))
-        if narrow and self.mode in {
-            "job-builder",
-            "backup-builder",
-            "job-library",
-            "settings",
-            "remote-accounts",
-            "remote-account-add",
-            "endpoint-select",
-        }:
-            fragments.append(("", "\n"))
+        fragments = self._header_fragments(width)
+        fragments.append(("class:separator", "─" * max(1, width) + "\n"))
         if self.mode == "exclusions":
             key_help = (
                 "j/k move | x toggle exact | E rules | f extension | "
@@ -3159,9 +3851,10 @@ class CloudHopperTUI:
             )
         elif self.mode == "job-library":
             key_help = (
-                "Enter | i import | e export | r validate | d remove local | Esc back\n"
+                "Enter load | E edit | i import | e export | "
+                "r validate | d remove local | Esc back\n"
                 if width >= 90
-                else "Enter load | i import | e export | r | d | Esc back\n"
+                else "Enter load | E edit | i/e | r | d | Esc back\n"
             )
         elif self.mode == "exclusion-manager":
             key_help = (
@@ -3187,9 +3880,12 @@ class CloudHopperTUI:
                     "j/k select | Enter continue/browse | s use current | r refresh | "
                     "p/n enter path | e exclusions | Esc back\n"
                 )
+        elif self.mode == "job-plan":
+            key_help = (
+                "P replan | R run | Y confirm sync deletion | n cancel | Esc back\n"
+            )
         elif self.mode == "exclusion-advanced":
             key_help = "Enter add rule | Esc cancel\n"
-        elif self.mode == "job-builder":
             builder = self.job_builder
             if self.job_builder_input_field is not None:
                 key_help = "Enter accept | Esc cancel field\n"
@@ -3225,60 +3921,44 @@ class CloudHopperTUI:
                 "j/k select | Enter edit/toggle | S save | T test rclone | "
                 "Esc back\n"
             )
+        elif self.mode == "confirm":
+            key_help = "y confirm | n/Esc cancel\n"
+        elif self.mode == "help":
+            key_help = "Any key closes help\n"
+        elif self.mode == "transfer":
+            key_help = "Ctrl-C exit CloudHopper\n"
         else:
             key_help = (
-                "Tab panes | g go | Space mark | c/F5 copy | B backup job | "
-                "C create job | J jobs | A accounts | E endpoint | , settings | "
-                "e exclusions | ? help | q quit\n"
+                "Tab pane | g go | Space mark | ? help\n"
+                if narrow
+                else (
+                    "Tab pane | g go | Space mark | F5 copy | "
+                    "B backup | C job | ? help\n"
+                )
             )
-        fragments.append(("", key_help))
-        fragments.append(("", "─" * max(20, width - 1) + "\n"))
         if self.mode == "endpoint-select":
             fragments.extend(self._render_endpoint_select(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "remote-accounts":
+        elif self.mode == "remote-accounts":
             fragments.extend(self._render_remote_accounts(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "remote-account-add":
+        elif self.mode == "remote-account-add":
             fragments.extend(self._render_remote_account_add(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "settings":
+        elif self.mode == "settings":
             fragments.extend(self._render_settings(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "job-library":
+        elif self.mode == "job-library":
             fragments.extend(self._render_job_library(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "job-builder":
+        elif self.mode == "job-builder":
             fragments.extend(self._render_job_builder(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode == "backup-builder":
+        elif self.mode == "backup-builder":
             fragments.extend(self._render_backup_builder(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-        if self.mode in {
+        elif self.mode == "job-plan":
+            fragments.extend(self._render_loaded_job_plan(width))
+        elif self.mode in {
             "exclusions",
             "exclusion-manager",
             "exclusion-advanced",
         }:
             fragments.extend(self._render_exclusion_editor(width))
-            fragments.append(("", "─" * max(20, width - 1) + "\n"))
-            fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-            return FormattedText(fragments)
-
-        if narrow:
+        elif narrow:
             label = "LEFT" if self.active_index == 0 else "RIGHT"
             fragments.extend(
                 self._render_pane(self.active, label, max(24, width - 2), active=True)
@@ -3286,22 +3966,86 @@ class CloudHopperTUI:
             fragments.append(("", f"\nOther: {self.other.location.display}\n"))
         else:
             half = max(32, (width - 3) // 2)
-            left_lines = self._pane_lines(
+            left_rows = self._pane_rows(
                 self.left, "LEFT", half, self.active_index == 0
             )
-            right_lines = self._pane_lines(
+            right_rows = self._pane_rows(
                 self.right, "RIGHT", half, self.active_index == 1
             )
-            count = max(len(left_lines), len(right_lines))
+            count = max(len(left_rows), len(right_rows))
             for index in range(count):
-                left = left_lines[index] if index < len(left_lines) else ""
-                right = right_lines[index] if index < len(right_lines) else ""
-                fragments.append(("", f"{left:<{half}} │ {right:<{half}}\n"))
+                left_row = (
+                    left_rows[index]
+                    if index < len(left_rows)
+                    else PaneRow("", " " * half)
+                )
+                right_row = (
+                    right_rows[index]
+                    if index < len(right_rows)
+                    else PaneRow("", " " * half)
+                )
+                fragments.append((left_row.style, left_row.text))
+                fragments.append(("class:separator", " │ "))
+                fragments.append((right_row.style, right_row.text))
+                fragments.append(("", "\n"))
 
-        fragments.append(("", "─" * max(20, width - 1) + "\n"))
         fragments.extend(self._modal_fragments(width))
-        fragments.append(("class:status", f" {self.status[: max(20, width - 2)]}"))
-        return FormattedText(fragments)
+        return self._finish_render(fragments, key_help, width)
+
+    def _render_loaded_job_plan(self, width: int) -> list[tuple[str, str]]:
+        profile = self.loaded_job_profile
+        if profile is None:
+            lines = ["No portable job is loaded."]
+        else:
+            source = (
+                self.left
+                if profile.operation.source_side == "left"
+                else self.right
+            )
+            destination = (
+                self.left
+                if profile.operation.destination_side == "left"
+                else self.right
+            )
+            lines = [
+                f"Portable job: {profile.name}",
+                (
+                    f"Operation: {profile.operation.mode} / "
+                    f"{profile.operation.direction}"
+                ),
+                f"Source: {source.location.display}",
+                f"Destination: {destination.location.display}",
+                f"Exclusions: {len(profile.filters.exclude)} rule(s)",
+            ]
+            if self.backup_plan_loading:
+                lines.append("Calculating plan. No transfer or deletion is started.")
+            elif self.backup_plan is not None:
+                lines.extend(self._backup_plan_lines(self.backup_plan))
+                if self.backup_plan.sync:
+                    lines.append(
+                        "Delete candidates, moved to Drime trash after confirmation: "
+                        f"{len(self.backup_plan.deletion_candidates)}"
+                    )
+                    lines.extend(
+                        f"Delete candidate: {item.relative_path}"
+                        for item in self.backup_plan.deletion_candidates[:5]
+                    )
+            if self.job_delete_confirm:
+                lines.append(
+                    "CONFIRM: move reviewed destination-only files to Drime trash?"
+                )
+                lines.append("Press Y to confirm or n/Esc to cancel.")
+            if self.backup_run_loading:
+                lines.append(
+                    "Portable job is running. Progress appears in the status line."
+                )
+        return [
+            (
+                self._validation_line_style(line),
+                self._truncate(line, width - 1) + "\n",
+            )
+            for line in lines
+        ]
 
     def _render_backup_builder(self, width: int) -> list[tuple[str, str]]:
         builder = self.backup_builder
@@ -3318,8 +4062,7 @@ class CloudHopperTUI:
             lines.extend(
                 [
                     "Credential reference (not the secret):",
-                    f"  {self.backup_builder_input or builder.credential_ref}",
-                    "Enter env:NAME or vaultconfig:PROFILE:KEY",
+                    "Enter env:NAME or vaultconfig:PROFILE:KEY in the input block.",
                 ]
             )
         elif builder.stage is BackupBuilderStage.WORKSPACE:
@@ -3342,14 +4085,11 @@ class CloudHopperTUI:
                 lines.append(
                     "Will create: /" + ", /".join(builder.destination_create_segments)
                 )
-            if self.backup_builder_path_input:
-                lines.append(f"Enter destination path: {self.backup_builder_input}")
-            else:
-                for index, folder in enumerate(builder.folder_entries):
-                    pointer = ">" if index == builder.folder_index else " "
-                    lines.append(f"{pointer} {folder.name}/")
-                if not builder.folder_entries:
-                    lines.append("  [no folders]")
+            for index, folder in enumerate(builder.folder_entries):
+                pointer = ">" if index == builder.folder_index else " "
+                lines.append(f"{pointer} {folder.name}/")
+            if not builder.folder_entries:
+                lines.append("  [no folders]")
         elif builder.stage is BackupBuilderStage.EXCLUSIONS:
             lines.append("Exclusions:")
             lines.extend(f"  {rule}" for rule in builder.exclude_rules)
@@ -3387,7 +4127,28 @@ class CloudHopperTUI:
             lines.append("Calculating plan. No destination changes are made.")
         if self.backup_run_loading:
             lines.append("Backup is running. Progress appears in the status line.")
-        return [("", self._truncate(line, width - 1) + "\n") for line in lines]
+        return [
+            (
+                "class:selection"
+                if line.lstrip().startswith("> ")
+                else self._validation_line_style(line),
+                self._truncate(line, width - 1) + "\n",
+            )
+            for line in lines
+        ]
+
+    def _validation_line_style(self, line: str) -> str:
+        if line.startswith("Run blocked:"):
+            return "class:error"
+        if line.startswith(("Conflict:", "Issue:", "Warning:", "CONFIRM:")):
+            return "class:warning"
+        if line.startswith("Result:") and self.backup_result is not None:
+            if self.backup_result.status in {"no_op", "completed"}:
+                return "class:success"
+            if self.backup_result.status == "completed_with_warnings":
+                return "class:warning"
+            return "class:error"
+        return ""
 
     def _backup_plan_lines(self, plan: BackupPlan | None) -> list[str]:
         if plan is None:
@@ -3424,7 +4185,11 @@ class CloudHopperTUI:
             ),
             "Run blocked: resolve conflicts or incomplete scan issues"
             if not plan.can_run
-            else "Press R to run this backup-only plan",
+            else (
+                "Press R to run this portable sync plan"
+                if plan.sync
+                else "Press R to run this backup-only plan"
+            ),
         ]
         for conflict in plan.conflicts[:5]:
             lines.append(f"Conflict: {conflict.relative_path}: {conflict.reason}")
@@ -3449,7 +4214,7 @@ class CloudHopperTUI:
             lines = ["No local source scan is available."]
         elif self.mode == "exclusion-advanced":
             lines = [
-                f"Advanced exclusion or negation rule: {editor.advanced_buffer}",
+                "Ignore-pattern editor",
                 (
                     "Type a syncengine ignore pattern. Start with ! to include "
                     "matching paths."
@@ -3545,19 +4310,19 @@ class CloudHopperTUI:
                     width - 1,
                 )
             )
-        return [("", line + "\n") for line in lines]
+        return [
+            (
+                "class:selection"
+                if line.startswith(">")
+                else "class:muted"
+                if "[~]" in line or "excluded by" in line
+                else "",
+                line + "\n",
+            )
+            for line in lines
+        ]
 
     def _modal_fragments(self, width: int) -> list[tuple[str, str]]:
-        if self.mode == "go":
-            remotes = ", ".join(sorted(self.known_remotes)) or "none"
-            return [
-                (
-                    "class:dialog",
-                    self._truncate(f" Go to [{remotes}]: {self.go_buffer}", width - 1)
-                    + "\n",
-                ),
-                ("", " Enter accept | Esc cancel\n"),
-            ]
         if self.mode == "confirm":
             destination = (
                 self.pending_destination.display if self.pending_destination else "?"
@@ -3572,29 +4337,36 @@ class CloudHopperTUI:
                     + "\n",
                 ),
                 (
-                    "",
-                    (
-                        " Existing destination files may be overwritten. "
-                        "y=yes | n/Esc=no\n"
-                    ),
+                    "class:warning",
+                    self._truncate(
+                        " Existing destination files may be overwritten.", width - 1
+                    )
+                    + "\n",
                 ),
+                ("", " y=yes | n/Esc=no\n"),
             ]
         if self.mode == "help":
             return [
-                (
-                    "class:dialog",
-                    (
-                        " Keys: j/k or arrows navigate | Enter open | h parent | "
-                        "Tab pane | Space mark\n"
-                    ),
-                ),
-                (
-                    "",
-                    (
-                        " g go | c/F5 review+copy | r refresh | q quit | "
-                        "any key closes help\n"
-                    ),
-                ),
+                ("class:title", "Navigation\n"),
+                ("", "  j/k, ↑/↓      move\n"),
+                ("", "  Enter         open\n"),
+                ("", "  h, Backspace  parent\n"),
+                ("", "  Tab           switch pane\n"),
+                ("", "  Space         mark entry\n"),
+                ("", "  g             go to location\n"),
+                ("class:title", "\nActions\n"),
+                ("", "  c, F5         review and copy\n"),
+                ("", "  B             backup job\n"),
+                ("", "  C             create job\n"),
+                ("", "  J             saved jobs\n"),
+                ("", "  A             accounts\n"),
+                ("", "  E             endpoint\n"),
+                ("", "  e             exclusions\n"),
+                ("", "  ,             settings\n"),
+                ("class:title", "\nApplication\n"),
+                ("", "  ?             help\n"),
+                ("", "  q             quit\n"),
+                ("class:dim", "Any key closes help.\n"),
             ]
         if self.mode == "transfer":
             return [
@@ -3612,19 +4384,27 @@ class CloudHopperTUI:
         self, pane: PaneState, label: str, width: int, active: bool
     ) -> list[tuple[str, str]]:
         return [
-            ("", line + "\n") for line in self._pane_lines(pane, label, width, active)
+            (row.style, row.text + "\n")
+            for row in self._pane_rows(pane, label, width, active)
         ]
 
-    def _pane_lines(
+    def _pane_rows(
         self, pane: PaneState, label: str, width: int, active: bool
-    ) -> list[str]:
+    ) -> list[PaneRow]:
         marker = ">" if active else " "
-        header = f"{marker} {label}: {pane.location.display}"
-        lines = [self._truncate(header, width)]
+        header = self._truncate(f"{marker} {label}: {pane.location.display}", width)
+        rows = [
+            PaneRow(
+                "class:pane-active-header" if active else "class:pane-inactive-header",
+                header.ljust(width),
+            )
+        ]
         if pane.loading:
-            lines.append("  [loading]")
+            rows.append(PaneRow("class:muted", "  [loading]".ljust(width)))
         if pane.error:
-            lines.append(self._truncate(f"  ! {pane.error}", width))
+            error = self._truncate(f"  ! {pane.error}", width)
+            rows.append(PaneRow("class:error", error.ljust(width)))
+
         visible_rows = max(6, shutil.get_terminal_size((100, 24)).lines - 9)
         if pane.entries:
             start = max(0, pane.cursor - visible_rows // 2)
@@ -3632,23 +4412,45 @@ class CloudHopperTUI:
             start = max(0, end - visible_rows)
             for index in range(start, end):
                 entry = pane.entries[index]
-                cursor = ">" if index == pane.cursor and active else " "
-                marked = "*" if entry.name in pane.marked else " "
+                selected = index == pane.cursor and active
+                marked = entry.name in pane.marked
+                cursor = ">" if selected else " "
+                mark = "*" if marked else " "
                 suffix = "/" if entry.is_dir else ""
                 size = (
                     ""
                     if entry.is_dir or entry.size is None
                     else self._human_size(entry.size)
                 )
-                prefix = f"{cursor}{marked} "
+                prefix = f"{cursor}{mark} "
                 available_name = max(8, width - len(prefix) - 12)
                 name = self._truncate(entry.name + suffix, available_name)
-                lines.append(
-                    self._truncate(f"{prefix}{name:<{available_name}} {size:>9}", width)
+                row = self._truncate(
+                    f"{prefix}{name:<{available_name}} {size:>9}", width
                 )
+                style = (
+                    "class:selection"
+                    if selected
+                    else "class:marked"
+                    if marked
+                    else "class:directory"
+                    if entry.is_dir
+                    else ""
+                )
+                rows.append(PaneRow(style, row.ljust(width)))
         elif not pane.loading and not pane.error:
-            lines.append("  [empty]")
-        return lines
+            rows.append(PaneRow("class:muted", "  [empty]".ljust(width)))
+        return rows
+
+    @staticmethod
+    def _truncate_input(value: str, width: int) -> str:
+        if len(value) <= width:
+            return value
+        if width <= 0:
+            return ""
+        if width == 1:
+            return value[-1:]
+        return "…" + value[-(width - 1) :]
 
     @staticmethod
     def _truncate(text: str, width: int) -> str:

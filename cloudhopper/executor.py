@@ -38,6 +38,7 @@ from cloudhopper.providers.drime import (
     RemoteFolderRef,
     WorkspaceRef,
 )
+from cloudhopper.remotes.store import RemoteAccountStore, RemoteRegistryError
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class BackupPhase(str, Enum):
     TRANSFERRING = "TRANSFERRING"
     VERIFYING_UPLOADS = "VERIFYING_UPLOADS"
     RESTORING_METADATA = "RESTORING_METADATA"
+    TRASHING = "TRASHING"
     DONE = "DONE"
 
 
@@ -78,6 +80,7 @@ class BackupFileResult:
         "metadata_repaired",
         "metadata_repair_failed",
         "upload_failed",
+        "trashed",
     ]
     verified: bool | None
     metadata_repaired: bool | None
@@ -115,12 +118,14 @@ class BackupExecutor:
         *,
         credential_resolver: CredentialResolver | None = None,
         provisioner: RcloneRemoteProvisioner | None = None,
+        remote_store: RemoteAccountStore | None = None,
     ) -> None:
         self.drime = drime
         self.rclone = rclone
         self.credential_resolver = credential_resolver or CredentialResolver()
         self.provisioner = provisioner or RcloneRemoteProvisioner(rclone)
 
+        self.remote_store = remote_store
     async def preflight(
         self,
         plan: BackupPlan,
@@ -128,6 +133,7 @@ class BackupExecutor:
         create_destination: bool = False,
         vault_password: str | None = None,
         resolved_token: str | None = None,
+        account_id: str | None = None,
         on_event: EventCallback | None = None,
     ) -> ExecutionBinding:
         await self._emit(
@@ -141,9 +147,26 @@ class BackupExecutor:
 
         profile = plan.profile
         if resolved_token is None:
+            credential_ref = profile.destination.credential_ref
+            if plan.account_id is not None:
+                if self.remote_store is None:
+                    raise DrimeAuthenticationError(
+                        "job account credentials require the remote-account registry"
+                    )
+                try:
+                    account = self.remote_store.get(plan.account_id)
+                except RemoteRegistryError as exc:
+                    raise DrimeAuthenticationError(
+                        "could not load the configured Drime account"
+                    ) from exc
+                if account is None:
+                    raise DrimeAuthenticationError(
+                        "the configured Drime account no longer exists"
+                    )
+                credential_ref = account.credential_ref
             try:
                 token = self.credential_resolver.resolve(
-                    profile.destination.credential_ref,
+                    credential_ref,
                     vault_password=vault_password,
                 )
             except CredentialResolutionError as exc:
@@ -208,7 +231,9 @@ class BackupExecutor:
             on_event,
             BackupEvent(BackupPhase.VERIFYING_BINDING, "Checking Drime/rclone binding"),
         )
-        remote = await self.provisioner.provision(profile, token)
+        remote = await self.provisioner.provision(
+            profile, token, account_id=account_id or plan.account_id
+        )
         location = Location.remote_path(remote.name, profile.destination.path)
         try:
             await self.rclone.list_entries(location, extra_env=remote.extra_env)
@@ -231,13 +256,19 @@ class BackupExecutor:
         create_destination: bool = False,
         vault_password: str | None = None,
         resolved_token: str | None = None,
+        account_id: str | None = None,
+        confirm_deletions: bool = False,
         on_event: EventCallback | None = None,
     ) -> BackupResult:
         if not plan.can_run:
             raise BackupConflictError(
                 "backup plan has conflicts or incomplete source-scan evidence"
             )
-        if not plan.upload_files:
+        if plan.deletion_candidates and not plan.sync:
+            raise BackupConflictError("deletion candidates require a sync plan")
+        if plan.deletion_candidates and confirm_deletions is not True:
+            raise BackupConflictError("sync deletion requires explicit confirmation")
+        if not plan.upload_files and not plan.deletion_candidates:
             await self._emit(
                 on_event, BackupEvent(BackupPhase.DONE, "No files to upload")
             )
@@ -248,8 +279,28 @@ class BackupExecutor:
             create_destination=create_destination,
             vault_password=vault_password,
             resolved_token=resolved_token,
+            account_id=account_id,
             on_event=on_event,
         )
+        if not plan.upload_files:
+            inventory = await self.drime.list_inventory_recursive(
+                plan.profile.destination.workspace_id,
+                binding.destination_folder.id,
+            )
+            remote_files = {file.relative_path: file for file in inventory.files}
+            results = await self._trash_confirmed_deletions(
+                plan, remote_files, on_event=on_event
+            )
+            await self._emit(on_event, BackupEvent(BackupPhase.DONE, "Sync completed"))
+            return BackupResult("completed", results)
+        if plan.deletion_candidates:
+            inventory = await self.drime.list_inventory_recursive(
+                plan.profile.destination.workspace_id,
+                binding.destination_folder.id,
+            )
+            self._validate_deletion_candidates(
+                plan, {file.relative_path: file for file in inventory.files}
+            )
         await self._emit(
             on_event,
             BackupEvent(
@@ -377,6 +428,12 @@ class BackupExecutor:
                 )
             )
 
+        if plan.deletion_candidates:
+            results.extend(
+                await self._trash_confirmed_deletions(
+                    plan, remote_files, on_event=on_event
+                )
+            )
         status = "completed_with_warnings" if warnings else "completed"
         await self._emit(on_event, BackupEvent(BackupPhase.DONE, "Backup completed"))
         return BackupResult(status, tuple(results), tuple(warnings))
@@ -390,6 +447,51 @@ class BackupExecutor:
             return remote.file_hash.casefold() == expected_sha256.casefold()
         result = await self.drime.verify_hash(remote.id, expected_sha256)
         return {"match": True, "mismatch": False, "unknown": None}[result]
+
+    async def _trash_confirmed_deletions(
+        self,
+        plan: BackupPlan,
+        remote_files: dict[str, RemoteFileRef],
+        *,
+        on_event: EventCallback | None,
+    ) -> tuple[BackupFileResult, ...]:
+        self._validate_deletion_candidates(plan, remote_files)
+        await self._emit(
+            on_event,
+            BackupEvent(
+                BackupPhase.TRASHING,
+                f"Moving {len(plan.deletion_candidates)} reviewed files to Drime trash",
+                total_files=len(plan.deletion_candidates),
+                total_bytes=sum(
+                    candidate.size for candidate in plan.deletion_candidates
+                ),
+            ),
+        )
+        await self.drime.trash_file_entries(
+            plan.profile.destination.workspace_id,
+            tuple(
+                candidate.remote_entry_id for candidate in plan.deletion_candidates
+            ),
+        )
+        return tuple(
+            BackupFileResult(candidate.relative_path, "trashed", None, None)
+            for candidate in plan.deletion_candidates
+        )
+
+    @staticmethod
+    def _validate_deletion_candidates(
+        plan: BackupPlan, remote_files: dict[str, RemoteFileRef]
+    ) -> None:
+        for candidate in plan.deletion_candidates:
+            remote = remote_files.get(candidate.relative_path)
+            if (
+                remote is None
+                or remote.id != candidate.remote_entry_id
+                or remote.size != candidate.size
+            ):
+                raise BackupConflictError(
+                    "sync deletion candidate changed after planning; create a new plan"
+                )
 
     @staticmethod
     def _validate_upload_sources(plan: BackupPlan) -> None:
