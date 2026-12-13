@@ -405,11 +405,15 @@ def _job_show(locator: Path, config_path: str | None, data_dir: str | None) -> i
         f"Exclusions: {len(profile.filters.exclude)} ({exclusion_patterns})",
         markup=False,
     )
-    verify = "yes" if profile.comparison.verify_after_transfer else "no"
+    verify = "required" if profile.comparison.verify_after_transfer else "disabled"
     preserve_mtime = "yes" if profile.comparison.preserve_mtime else "no"
     console.print(
         f"Comparison: {profile.comparison.algorithm}; "
-        f"verify after transfer: {verify}; preserve mtime: {preserve_mtime}",
+        f"preserve mtime: {preserve_mtime}",
+        markup=False,
+    )
+    console.print(
+        f"Post-transfer exact SHA-256 verification: {verify}",
         markup=False,
     )
     transfers = profile.rclone.transfers or "default"
@@ -619,7 +623,8 @@ def _print_backup_plan(plan: BackupPlan, console: Console) -> None:
         f"Scan: {plan.source_files} files / {plan.source_bytes} bytes; "
         f"included: {plan.included_files}; excluded: {plan.excluded_files}; "
         f"upload: {len(plan.upload_files)} files / {plan.upload_bytes} bytes; "
-        f"skip: {len(plan.skip_files)} files / {plan.skip_bytes} bytes; "
+        f"server-verified unchanged: {len(plan.skip_files)} files / "
+        f"{plan.skip_bytes} bytes; "
         f"conflicts: {len(plan.conflicts) + len(plan.conflict_files)}; "
         f"delete: {len(plan.deletion_candidates)} files",
         markup=False,

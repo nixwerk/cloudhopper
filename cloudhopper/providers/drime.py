@@ -41,6 +41,7 @@ class RemoteFileRef:
     id: int
     relative_path: str
     size: int
+    # Provider-declared metadata, not authoritative integrity evidence.
     file_hash: str | None
     client_last_modified: int | None
 
@@ -51,7 +52,20 @@ class RemoteInventory:
     folders: tuple[str, ...]
 
 
-IntegrityResult = Literal["match", "mismatch", "unknown"]
+IntegrityStatusName = Literal["verified", "mismatch", "unverified"]
+
+
+@dataclass(frozen=True)
+class RemoteIntegrityVerification:
+    entry_id: int
+    expected_sha256: str
+    server_sha256: str | None
+    status: IntegrityStatusName
+    reason: str | None = None
+
+    @property
+    def verified(self) -> bool:
+        return self.status == "verified"
 
 
 class DrimeService:
@@ -61,6 +75,7 @@ class DrimeService:
         *,
         client: Any | None = None,
         manager_factory: Any | None = None,
+        integrity_service_factory: Any | None = None,
     ) -> None:
         if client is None and not token:
             raise CloudDrimeAuthenticationError("Drime credential is empty")
@@ -82,6 +97,8 @@ class DrimeService:
             manager_factory = FileEntriesManager
         self._client = client
         self._manager_factory = manager_factory
+        self._integrity_service_factory = integrity_service_factory
+        self._integrity_service_instance = None
 
     async def list_workspaces(self) -> list[WorkspaceRef]:
         response = await self._invoke(self._client.get_workspaces)
@@ -176,11 +193,53 @@ class DrimeService:
         entry = _unwrap_file_entry(response)
         return _remote_file_ref(entry, _entry_name(entry))
 
-    async def verify_hash(self, entry_id: int, sha256: str) -> IntegrityResult:
-        response = await self._invoke(
-            self._client.verify_file_integrity, entry_id, sha256
+    async def verify_integrity(
+        self, entry_id: int, expected_sha256: str
+    ) -> RemoteIntegrityVerification:
+        result = await self._invoke(
+            self._get_integrity_service().verify_entry,
+            entry_id,
+            expected_sha256,
         )
-        return self.parse_integrity_response(response)
+        try:
+            status = result.status.value
+        except AttributeError:
+            raise DrimeResponseError(
+                "PyDrime returned an unsupported integrity status"
+            ) from None
+        if not isinstance(status, str) or status not in {
+            "verified",
+            "mismatch",
+            "unverified",
+        }:
+            raise DrimeResponseError("PyDrime returned an unsupported integrity status")
+        try:
+            return RemoteIntegrityVerification(
+                entry_id=result.entry_id,
+                expected_sha256=result.expected_sha256,
+                server_sha256=result.server_sha256,
+                status=status,
+                reason=result.reason,
+            )
+        except AttributeError:
+            raise DrimeResponseError(
+                "PyDrime returned an invalid integrity result"
+            ) from None
+
+    def _get_integrity_service(self) -> Any:
+        if self._integrity_service_instance is None:
+            factory = self._integrity_service_factory
+            if factory is None:
+                try:
+                    from pydrime import IntegrityService
+                except ImportError as exc:
+                    raise DrimeDependencyError(
+                        "PyDrime with integrity support is not installed; "
+                        "use cloudhopper[drime]"
+                    ) from exc
+                factory = IntegrityService
+            self._integrity_service_instance = factory(self._client)
+        return self._integrity_service_instance
 
     async def set_client_mtime(self, entry_id: int, epoch_ms: int) -> None:
         await self._invoke(
@@ -208,31 +267,6 @@ class DrimeService:
             delete_forever=False,
             workspace_id=workspace_id,
         )
-
-    @staticmethod
-    def parse_integrity_response(response: Any) -> IntegrityResult:
-        if isinstance(response, bool):
-            return "match" if response else "mismatch"
-        if not isinstance(response, Mapping):
-            return "unknown"
-
-        keys = [key for key in ("valid", "match", "matches") if key in response]
-        if keys:
-            if any(not isinstance(response[key], bool) for key in keys):
-                return "unknown"
-            values = [response[key] for key in keys]
-            if len(values) == 1 or all(value == values[0] for value in values):
-                return "match" if values[0] else "mismatch"
-            return "unknown"
-
-        status = response.get("status")
-        if isinstance(status, str):
-            normalized = status.casefold()
-            if normalized in {"match", "matched", "valid", "verified"}:
-                return "match"
-            if normalized in {"mismatch", "not_match", "invalid", "mismatched"}:
-                return "mismatch"
-        return "unknown"
 
     async def _invoke(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         try:

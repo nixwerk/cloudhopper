@@ -2982,6 +2982,16 @@ class CloudHopperTUI:
                 marker = ">" if index == self.job_builder_index else " "
                 style = "class:selection" if marker == ">" else ""
                 lines.append((style, f"{marker} {label}: {value}\n"))
+            if self.job_builder_index == 1:
+                lines.append(
+                    (
+                        "class:dim",
+                        (
+                            "  Enabled requires exact server-side SHA-256\n"
+                            "  verification for every transferred Drime file.\n"
+                        ),
+                    )
+                )
         elif builder.stage is JobBuilderStage.REVIEW:
             lines.extend(
                 [
@@ -3000,9 +3010,9 @@ class CloudHopperTUI:
                     ("", f"Exclusions: {len(builder.exclude_rules)} pattern(s)\n"),
                     (
                         "",
-                        "Verification: enabled\n"
+                        "Post-transfer verification: required\n"
                         if builder.comparison.verify_after_transfer
-                        else "Verification: disabled\n",
+                        else "Post-transfer verification: disabled\n",
                     ),
                     (
                         "",
@@ -4331,7 +4341,7 @@ class CloudHopperTUI:
                 f"{self._human_size(plan.excluded_bytes)}"
             ),
             (
-                f"Unchanged by SHA-256: {len(plan.skip_files)} files / "
+                f"Server-verified unchanged: {len(plan.skip_files)} files / "
                 f"{self._human_size(plan.skip_bytes)}"
             ),
             (
@@ -4340,9 +4350,9 @@ class CloudHopperTUI:
             ),
             f"Conflicts: {conflict_count}  |  Scan issues: {len(plan.issues)}",
             (
-                "SHA-256 after upload: yes"
+                "Exact SHA-256 verification after transfer: required"
                 if plan.profile.comparison.verify_after_upload
-                else "SHA-256 after upload: no"
+                else "Exact SHA-256 verification after transfer: disabled"
             ),
             (
                 "Preserve client mtime: yes"

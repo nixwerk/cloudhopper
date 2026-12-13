@@ -30,6 +30,17 @@ python -m pip install 'cloudhopper[drime]'
 Then use `cloudhopper account test ACCOUNT_ID` to test the configured account and
 credential reference.
 
+## PyDrime integrity API is unavailable
+
+Check `cloudhopper doctor` for the `PyDrime integrity API` result. If PyDrime is not
+installed, install the Drime extra. If it is installed but too old or cannot be
+imported, use a PyDrime build that exports `IntegrityService`, `IntegrityStatus`, and
+`IntegrityVerification`.
+
+Same-size comparison requires this API and blocks planning if exact equality cannot be
+established. Disabling `verify_after_transfer` only disables post-transfer verification.
+When that setting is enabled, an upload that is mismatched or unverified fails the run.
+
 ## VaultConfig is unavailable
 
 Install the VaultConfig extra:

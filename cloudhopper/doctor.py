@@ -20,6 +20,26 @@ class Check:
     detail: str
 
 
+def _pydrime_integrity_api_check() -> Check:
+    name = "PyDrime integrity API"
+    if importlib.util.find_spec("pydrime") is None:
+        return Check(name, False, "PyDrime not installed; install cloudhopper[drime]")
+    try:
+        pydrime = importlib.import_module("pydrime")
+    except ImportError:
+        return Check(name, False, "PyDrime is installed but could not be imported")
+    required = ("IntegrityService", "IntegrityStatus", "IntegrityVerification")
+    missing = [symbol for symbol in required if not hasattr(pydrime, symbol)]
+    if missing:
+        symbols = ", ".join(missing)
+        return Check(
+            name,
+            False,
+            f"PyDrime is installed but too old; missing {symbols}",
+        )
+    return Check(name, True, "available")
+
+
 async def run_checks(config: AppConfig) -> list[Check]:
     runner = RcloneRunner(config.rclone_executable, config.rclone_config)
     checks = [
@@ -45,6 +65,7 @@ async def run_checks(config: AppConfig) -> list[Check]:
             importlib.util.find_spec("pydrime") is not None,
             "optional extra: drime",
         ),
+        _pydrime_integrity_api_check(),
         Check(
             "vaultconfig",
             importlib.util.find_spec("vaultconfig") is not None,

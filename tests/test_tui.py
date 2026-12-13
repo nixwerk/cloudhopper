@@ -708,7 +708,7 @@ def test_pending_input_values_render_only_in_the_shared_prompt_block(tmp_path):
     app.job_builder_input_field = "transfers"
     app.job_builder_input = "99"
     text = "".join(fragment[1] for fragment in app._render())
-    assert text.count("99") == 1
+    assert text.count(app.job_builder_input) == 1
     assert "Rclone transfers: 4" in text
 
     app.mode = "backup-builder"
@@ -2077,3 +2077,57 @@ def test_job_library_edits_existing_portable_job_in_place(tmp_path):
     assert updated.operation == profile.operation
     assert app.editing_job_path is None
     assert "Updated job edited-job" in app.status
+
+
+def test_backup_plan_integrity_wording_distinguishes_post_transfer_setting(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path))
+    plan = SimpleNamespace(
+        profile=_saved_profile(tmp_path),
+        source_files=1,
+        source_bytes=3,
+        included_files=1,
+        included_bytes=3,
+        excluded_files=0,
+        excluded_bytes=0,
+        skip_files=(object(),),
+        skip_bytes=3,
+        upload_files=(),
+        upload_bytes=0,
+        conflicts=(),
+        conflict_files=(),
+        issues=(),
+        sync=False,
+        can_run=True,
+    )
+
+    lines = app._backup_plan_lines(plan)
+
+    assert any("Server-verified unchanged:" in line for line in lines)
+    assert "Exact SHA-256 verification after transfer: required" in lines
+
+    plan.profile = replace(
+        plan.profile,
+        comparison=ComparisonSpec(verify_after_transfer=False),
+    )
+    lines = app._backup_plan_lines(plan)
+    assert "Exact SHA-256 verification after transfer: disabled" in lines
+
+
+def test_job_builder_explains_enabled_post_transfer_verification(tmp_path):
+    from cloudhopper.tui.job_builder import JobBuilderStage
+
+    app = CloudHopperTUI(load_config(data_dir=tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    app.left.location = Location.local(source)
+    app.left.endpoint = LocalEndpoint(source)
+    app.right.location = Location.remote_path("archive", "backups")
+    app.right.endpoint = RcloneEndpoint("archive", "backups")
+    app._start_job_builder()
+    app.job_builder.stage = JobBuilderStage.OPTIONS
+    app.job_builder_index = 1
+
+    text = "".join(fragment[1] for fragment in app._render_job_builder(120))
+
+    assert "Enabled requires exact server-side SHA-256" in text
+    assert "verification for every transferred Drime file." in text

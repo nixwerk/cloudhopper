@@ -1,0 +1,340 @@
+schema_version: 1
+object_type: commit_audit_sheet
+versioning:
+  schema_version: 1
+  revision: 3
+release_version: v0.1.0
+git_base_ref: 67adc7c85bf337fb495e890af8e3de181d81b54f8479fe3ef1344874e15b62fa
+git_base_sha: 67adc7c85bf337fb495e890af8e3de181d81b54f8479fe3ef1344874e15b62fa
+git_head_ref: 48888f943069f842a94c31ae03300db3c2b719628f613db0227bd4bb7d8cdac8
+git_head_sha: 48888f943069f842a94c31ae03300db3c2b719628f613db0227bd4bb7d8cdac8
+git_range: 67adc7c85bf337fb495e890af8e3de181d81b54f8479fe3ef1344874e15b62fa..48888f943069f842a94c31ae03300db3c2b719628f613db0227bd4bb7d8cdac8
+commit_count: 6
+rows:
+  - sha: 3d16e4b7c8136807e38e8b0d645e8983fbdab82978ecf90bf50fbf0f6920c3f8
+    source_ref: git:3d16e4b7c8136807e38e8b0d645e8983fbdab82978ecf90bf50fbf0f6920c3f8
+    short_sha: 3d16e4b
+    changed_paths:
+      - .codecrate.toml
+      - .gitignore
+      - .ledger/ledger.toml
+      - .ledger/taskledger/.ledger-project.toml
+      - .ledger/taskledger/config.toml
+      - .pre-commit-config.yaml
+      - .prettierrc.yml
+      - .ruff.toml
+      - DESIGN.md
+      - README.md
+      - cloudhopper/__init__.py
+      - cloudhopper/__main__.py
+      - cloudhopper/backends/__init__.py
+      - cloudhopper/backends/browser.py
+      - cloudhopper/backends/local.py
+      - cloudhopper/backends/rclone.py
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/credentials.py
+      - cloudhopper/doctor.py
+      - cloudhopper/models.py
+      - cloudhopper/providers/__init__.py
+      - cloudhopper/providers/base.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/tui/__init__.py
+      - cloudhopper/tui/app.py
+      - pyproject.toml
+      - tests/test_config.py
+      - tests/test_credentials.py
+      - tests/test_local_backend.py
+      - tests/test_models.py
+      - tests/test_rclone.py
+      - tests/test_tui.py
+    stats:
+      files_changed: 33
+      insertions: 1815
+      deletions: 1
+    inspected: true
+    inspected_paths:
+      - README.md
+      - cloudhopper/backends/local.py
+      - cloudhopper/backends/rclone.py
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/credentials.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/tui/app.py
+    observed_behavior:
+      Introduces a prompt_toolkit two-pane browser for local directories and rclone
+      remotes, explicit copy review, and shell-free rclone transfers with live output.
+      It also defines optional Drime and VaultConfig integration points and diagnostics.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: initial version"
+    target_entry_id: entry-0001
+    notes: ""
+  - sha: 6763080278680b8090ab08c90732619a0bb150f2ca51179b2e6529274de431d2
+    source_ref: git:6763080278680b8090ab08c90732619a0bb150f2ca51179b2e6529274de431d2
+    short_sha: "6763080"
+    changed_paths:
+      - cloudhopper/backends/rclone.py
+      - cloudhopper/backends/rclone_config.py
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/doctor.py
+      - cloudhopper/errors.py
+      - cloudhopper/executor.py
+      - cloudhopper/filters.py
+      - cloudhopper/hashing.py
+      - cloudhopper/jobs/__init__.py
+      - cloudhopper/jobs/models.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/planner.py
+      - cloudhopper/providers/__init__.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/scanner.py
+      - cloudhopper/tui/app.py
+      - cloudhopper/tui/backup_builder.py
+      - cloudhopper/tui/exclusions.py
+      - pyproject.toml
+      - tests/test_backup_acceptance.py
+      - tests/test_backup_builder.py
+      - tests/test_cli.py
+      - tests/test_config.py
+      - tests/test_drime_service.py
+      - tests/test_exclusion_editor.py
+      - tests/test_executor.py
+      - tests/test_filters.py
+      - tests/test_hashing.py
+      - tests/test_job_models.py
+      - tests/test_job_store.py
+      - tests/test_planner.py
+      - tests/test_rclone.py
+      - tests/test_rclone_config.py
+      - tests/test_scanner.py
+      - tests/test_tui.py
+    stats:
+      files_changed: 36
+      insertions: 7726
+      deletions: 95
+    inspected: true
+    inspected_paths:
+      - cloudhopper/executor.py
+      - cloudhopper/jobs/models.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/planner.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/scanner.py
+      - cloudhopper/tui/backup_builder.py
+      - tests/test_backup_acceptance.py
+      - tests/test_executor.py
+      - tests/test_planner.py
+    observed_behavior:
+      Adds saved schema-v1 backup profiles, local scanning and exclusions, stable local
+      SHA-256 snapshots, Drime inventory planning, rclone upload execution, upload
+      verification attempts, and optional client-time restoration.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: first working version"
+    target_entry_id: entry-0002
+    notes: ""
+  - sha: 2f69fc807097271ff2fff0d8e00cbb62cc4f91df229b74bc968ab5c201a9dbbb
+    source_ref: git:2f69fc807097271ff2fff0d8e00cbb62cc4f91df229b74bc968ab5c201a9dbbb
+    short_sha: 2f69fc8
+    changed_paths:
+      - cloudhopper/backends/browser.py
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/credentials.py
+      - cloudhopper/jobs/__init__.py
+      - cloudhopper/jobs/models.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/persistence.py
+      - cloudhopper/remotes/__init__.py
+      - cloudhopper/remotes/models.py
+      - cloudhopper/remotes/store.py
+      - cloudhopper/tui/app.py
+      - cloudhopper/tui/job_builder.py
+      - tests/test_cli.py
+      - tests/test_config.py
+      - tests/test_credentials.py
+      - tests/test_job_builder.py
+      - tests/test_job_models.py
+      - tests/test_job_store.py
+      - tests/test_remote_accounts.py
+      - tests/test_remote_models.py
+      - tests/test_remote_store.py
+      - tests/test_tui.py
+    stats:
+      files_changed: 23
+      insertions: 4611
+      deletions: 81
+    inspected: true
+    inspected_paths:
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/jobs/models.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/remotes/models.py
+      - cloudhopper/remotes/store.py
+      - cloudhopper/tui/app.py
+      - cloudhopper/tui/job_builder.py
+      - tests/test_job_builder.py
+      - tests/test_remote_accounts.py
+    observed_behavior:
+      Adds machine-configuration commands, a non-secret Drime account registry, portable
+      schema-v2 endpoint and operation models, schema-v1 migration, job persistence,
+      import/export, and TUI and CLI workflows for building and managing saved jobs.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: add job builder"
+    target_entry_id: entry-0003
+    notes: ""
+  - sha: 81f59683a41a9a63b197aea0d858d61f94778fec734a85a62b920c08f6fead4e
+    source_ref: git:81f59683a41a9a63b197aea0d858d61f94778fec734a85a62b920c08f6fead4e
+    short_sha: 81f5968
+    changed_paths:
+      - README.md
+      - cloudhopper/backends/rclone_config.py
+      - cloudhopper/cli.py
+      - cloudhopper/executor.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/planner.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/remotes/store.py
+      - cloudhopper/tui/app.py
+      - cloudhopper/tui/presentation.py
+      - cloudhopper/tui/theme.py
+      - tests/test_backup_acceptance.py
+      - tests/test_cli.py
+      - tests/test_drime_service.py
+      - tests/test_executor.py
+      - tests/test_planner.py
+      - tests/test_rclone_config.py
+      - tests/test_remote_store.py
+      - tests/test_tui.py
+    stats:
+      files_changed: 19
+      insertions: 3420
+      deletions: 313
+    inspected: true
+    inspected_paths:
+      - README.md
+      - cloudhopper/backends/rclone_config.py
+      - cloudhopper/cli.py
+      - cloudhopper/executor.py
+      - cloudhopper/planner.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/remotes/store.py
+      - cloudhopper/tui/app.py
+      - tests/test_backup_acceptance.py
+      - tests/test_executor.py
+    observed_behavior:
+      Integrates saved jobs with Drime account bindings, adds sync deletion candidates
+      after complete scans and exclusion checks, and requires explicit confirmation
+      before moving approved remote-only files to recoverable Drime trash. The TUI and
+      CLI expose the account and plan/run workflows.
+    public_impact: public
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: improved ux"
+    target_entry_id: entry-0004
+    notes: ""
+  - sha: ee74b1bbc513c4eccd2dd6d796dc96dce005450369cc8145a9d80b595f1bfc29
+    source_ref: git:ee74b1bbc513c4eccd2dd6d796dc96dce005450369cc8145a9d80b595f1bfc29
+    short_sha: ee74b1b
+    changed_paths:
+      - docs/Makefile
+      - docs/conf.py
+      - docs/index.md
+      - docs/make.bat
+      - docs/make.py
+      - docs/requirements.txt
+    stats:
+      files_changed: 6
+      insertions: 359
+      deletions: 0
+    inspected: true
+    inspected_paths:
+      - docs/Makefile
+      - docs/conf.py
+      - docs/index.md
+      - docs/make.bat
+      - docs/make.py
+      - docs/requirements.txt
+    observed_behavior:
+      Adds Sphinx configuration and dependencies, a manual entry point that includes the
+      README, and Makefile, Windows batch, and Python commands for warning-strict
+      documentation builds.
+    public_impact: docs
+    decision: accepted
+    stale: false
+    evidence_subject: "doc: add first doc"
+    target_entry_id: entry-0005
+    notes: ""
+  - sha: 48888f943069f842a94c31ae03300db3c2b719628f613db0227bd4bb7d8cdac8
+    source_ref: git:48888f943069f842a94c31ae03300db3c2b719628f613db0227bd4bb7d8cdac8
+    short_sha: 48888f9
+    changed_paths:
+      - README.md
+      - cloudhopper/backends/rclone_config.py
+      - cloudhopper/cli.py
+      - cloudhopper/config.py
+      - cloudhopper/executor.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/planner.py
+      - cloudhopper/providers/drime.py
+      - cloudhopper/tui/app.py
+      - docs/accounts.md
+      - docs/architecture.md
+      - docs/cli.md
+      - docs/concepts.md
+      - docs/configuration.md
+      - docs/getting-started.md
+      - docs/index.md
+      - docs/jobs.md
+      - docs/safety.md
+      - docs/troubleshooting.md
+      - docs/tui.md
+      - tests/test_backup_acceptance.py
+      - tests/test_cli.py
+      - tests/test_config.py
+      - tests/test_drime_service.py
+      - tests/test_executor.py
+      - tests/test_job_store.py
+      - tests/test_planner.py
+      - tests/test_rclone_config.py
+      - tests/test_remote_store.py
+      - tests/test_tui.py
+    stats:
+      files_changed: 30
+      insertions: 2159
+      deletions: 432
+    inspected: true
+    inspected_paths:
+      - README.md
+      - cloudhopper/cli.py
+      - cloudhopper/jobs/store.py
+      - cloudhopper/tui/app.py
+      - docs/accounts.md
+      - docs/architecture.md
+      - docs/cli.md
+      - docs/configuration.md
+      - docs/getting-started.md
+      - docs/jobs.md
+      - docs/safety.md
+      - docs/troubleshooting.md
+      - docs/tui.md
+      - tests/test_cli.py
+      - tests/test_job_store.py
+    observed_behavior:
+      Adds a multi-page operator manual for accounts, configuration, jobs, CLI use,
+      architecture, safety, and troubleshooting. Job commands also resolve saved jobs by
+      exact profile ID, filename stem, unique name, or existing file path.
+    public_impact: docs
+    decision: accepted
+    stale: false
+    evidence_subject: "feat: better docs"
+    target_entry_id: entry-0006
+    notes: ""

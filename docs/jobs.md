@@ -58,6 +58,18 @@ machine-specific and may require rebinding after import.
 Exclusion patterns use CloudHopper's syncengine-backed ignore semantics. SHA-256
 comparison is used by the current portable planning path.
 
+Drime `file_hash` metadata is not proof of stored content. Every existing same-size file
+is compared by hashing the stable local file and asking PyDrime to verify the exact
+Drime entry. `VERIFIED` skips the file, `MISMATCH` schedules an upload, and `UNVERIFIED`
+blocks the plan as a conflict. This comparison still runs when post-transfer
+verification is disabled.
+
+`verify_after_transfer = true` requires exact server-side SHA-256 verification for every
+uploaded Drime file. A mismatch, unverified result, missing entry, or verification error
+fails the run. When set to `false`, the transfer may complete without cryptographic
+verification of uploaded files. This setting controls post-transfer checks only; it does
+not disable the same-size comparison above.
+
 ## Current execution limits
 
 The endpoint model can represent local paths, rclone remotes, and Drime

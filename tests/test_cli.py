@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+from cloudhopper import doctor
 from cloudhopper.executor import BackupResult
 from cloudhopper.jobs import BackupProfileStore
 from cloudhopper.jobs.models import (
@@ -264,7 +265,7 @@ def test_job_show_resolves_exact_name_without_displaying_credential(tmp_path, ca
     assert "Operation: copy left-to-right" in captured.out
     assert "Exclusions: 2" in captured.out
     assert "Comparison: sha256" in captured.out
-    assert "verify after transfer: yes" in captured.out
+    assert "Post-transfer exact SHA-256 verification: required" in captured.out
     assert "preserve mtime: no" in captured.out
     assert "rclone tuning: transfers=4, checkers=8" in captured.out
     assert "Needs rebind: yes" in captured.out
@@ -618,3 +619,46 @@ def test_config_validate_reports_invalid_schema(tmp_path, capsys):
 
     assert result == 2
     assert "unsupported CloudHopper config schema version" in capsys.readouterr().err
+
+
+def test_doctor_reports_missing_pydrime_integrity_api(monkeypatch):
+    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda _name: None)
+
+    check = doctor._pydrime_integrity_api_check()
+
+    assert check.name == "PyDrime integrity API"
+    assert not check.ok
+    assert "not installed" in check.detail
+
+
+def test_doctor_reports_old_pydrime_integrity_api(monkeypatch):
+    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(
+        doctor.importlib,
+        "import_module",
+        lambda _name: SimpleNamespace(IntegrityService=object),
+    )
+
+    check = doctor._pydrime_integrity_api_check()
+
+    assert not check.ok
+    assert "too old" in check.detail
+    assert "IntegrityStatus" in check.detail
+
+
+def test_doctor_reports_available_pydrime_integrity_api(monkeypatch):
+    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(
+        doctor.importlib,
+        "import_module",
+        lambda _name: SimpleNamespace(
+            IntegrityService=object,
+            IntegrityStatus=object,
+            IntegrityVerification=object,
+        ),
+    )
+
+    check = doctor._pydrime_integrity_api_check()
+
+    assert check.ok
+    assert check.detail == "available"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
 import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -36,9 +35,32 @@ from cloudhopper.providers.drime import (
     DrimeService,
     RemoteFileRef,
     RemoteFolderRef,
+    RemoteIntegrityVerification,
+    RemoteInventory,
     WorkspaceRef,
 )
 from cloudhopper.remotes.store import RemoteAccountStore, RemoteRegistryError
+
+
+def _remote_file_map(inventory: RemoteInventory) -> dict[str, RemoteFileRef]:
+    remote_files: dict[str, RemoteFileRef] = {}
+    for remote in inventory.files:
+        path = remote.relative_path
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or "\\" in path
+            or "\x00" in path
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            raise VerificationError("Drime inventory contains an unsafe file path")
+        if path in remote_files:
+            raise VerificationError(
+                f"Drime inventory contains a duplicate file path: {path}"
+            )
+        remote_files[path] = remote
+    return remote_files
 
 
 @dataclass(frozen=True)
@@ -361,13 +383,20 @@ class BackupExecutor:
 
         await self._emit(
             on_event,
-            BackupEvent(BackupPhase.VERIFYING_UPLOADS, "Verifying uploaded files"),
+            BackupEvent(
+                BackupPhase.VERIFYING_UPLOADS,
+                (
+                    "Verifying uploaded files with Drime"
+                    if plan.profile.comparison.verify_after_upload
+                    else "Post-transfer verification disabled"
+                ),
+            ),
         )
         inventory = await self.drime.list_inventory_recursive(
             plan.profile.destination.workspace_id,
             binding.destination_folder.id,
         )
-        remote_files = {file.relative_path: file for file in inventory.files}
+        remote_files = _remote_file_map(inventory)
         results: list[BackupFileResult] = []
         warnings: list[str] = []
         for planned in plan.upload_files:
@@ -381,24 +410,39 @@ class BackupExecutor:
                     f"uploaded file size mismatch: {planned.relative_path}"
                 )
             if plan.profile.comparison.verify_after_upload:
-                verified = await self._verify_remote_hash(remote, planned.local_sha256)
+                verification = await self._verify_uploaded_file(
+                    remote, planned.local_sha256
+                )
+                if verification.status == "mismatch":
+                    raise VerificationError(
+                        f"uploaded file integrity mismatch: {planned.relative_path}\n"
+                        f"entry ID: {remote.id}\n"
+                        f"expected: {planned.local_sha256}\n"
+                        f"server:   {verification.server_sha256 or 'unavailable'}"
+                    )
+                if verification.status == "unverified":
+                    reason = (
+                        verification.reason or "no trustworthy result was established"
+                    )
+                    raise VerificationError(
+                        f"uploaded file could not be verified: "
+                        f"{planned.relative_path}\n"
+                        f"entry ID: {remote.id}\n"
+                        f"reason: {reason}"
+                    )
+                if verification.status != "verified":
+                    raise VerificationError(
+                        "PyDrime returned an unsupported integrity status"
+                    )
+                verified = True
             else:
                 verified = None
                 warnings.append(
                     f"post-upload verification disabled: {planned.relative_path}"
                 )
-            if verified is False:
-                raise VerificationError(
-                    f"uploaded file SHA-256 mismatch: {planned.relative_path}"
-                )
-            if verified is None and plan.profile.comparison.verify_after_upload:
-                warnings.append(
-                    f"SHA-256 verification unavailable: {planned.relative_path}"
-                )
-
             metadata_repaired: bool | None = None
             state = "uploaded_verified" if verified else "uploaded_unverified"
-            message = None
+            message = "verification disabled" if verified is None else None
             if plan.profile.comparison.preserve_mtime:
                 await self._emit(
                     on_event,
@@ -439,15 +483,14 @@ class BackupExecutor:
         await self._emit(on_event, BackupEvent(BackupPhase.DONE, "Backup completed"))
         return BackupResult(status, tuple(results), tuple(warnings))
 
-    async def _verify_remote_hash(
+    async def _verify_uploaded_file(
         self, remote: RemoteFileRef, expected_sha256: str | None
-    ) -> bool | None:
+    ) -> RemoteIntegrityVerification:
         if expected_sha256 is None:
-            return None
-        if remote.file_hash and re.fullmatch(r"[0-9a-fA-F]{64}", remote.file_hash):
-            return remote.file_hash.casefold() == expected_sha256.casefold()
-        result = await self.drime.verify_hash(remote.id, expected_sha256)
-        return {"match": True, "mismatch": False, "unknown": None}[result]
+            raise VerificationError(
+                "post-transfer verification requires a local SHA-256"
+            )
+        return await self.drime.verify_integrity(remote.id, expected_sha256)
 
     async def _trash_confirmed_deletions(
         self,

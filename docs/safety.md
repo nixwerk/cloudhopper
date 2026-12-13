@@ -50,3 +50,18 @@ Portable job planning and execution currently support a local source and a bound
 destination. Other endpoint combinations are not supported by this workflow. In-flight
 transfer cancellation and reconciliation are not implemented. A run can therefore be
 interrupted without transactional rollback.
+
+## Exact content integrity
+
+Drime `file_hash` values are provider metadata, not independent evidence of stored
+content. For every existing same-size file, CloudHopper hashes the stable local source
+and asks PyDrime to verify the exact remote entry. A verified match is unchanged, a
+verified mismatch is uploaded, and an unverified result blocks planning as a conflict.
+Metadata does not decide equality.
+
+When `verify_after_transfer = true`, every uploaded file must receive an exact
+server-side SHA-256 verification result. A mismatch, unverified result, missing entry,
+or provider error fails the run before metadata repair. When it is `false`,
+post-transfer verification is explicitly disabled and a transfer can complete without
+cryptographic verification. This setting does not disable exact checks for existing
+same-size files.

@@ -17,4 +17,5 @@ cli
 safety
 troubleshooting
 architecture
+changelog
 ```

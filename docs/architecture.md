@@ -46,8 +46,12 @@ provider-specific operation.
 ## Drime provider service
 
 The optional `pydrime` integration handles Drime-specific authentication checks,
-workspace discovery, folder resolution, remote inventory, metadata/hashes, and
-recoverable trash operations. It is not the generic transfer engine.
+workspace discovery, folder resolution, remote inventory, exact-entry integrity
+verification, and recoverable trash operations. Drime may expose `file_hash` metadata,
+but CloudHopper does not treat it as independent integrity evidence. For same-size
+comparisons, CloudHopper hashes the stable local source and asks PyDrime's
+`IntegrityService` to verify the exact Drime entry ID against that SHA-256. Only
+`VERIFIED` establishes equality.
 
 ## Planning and execution pipeline
 
@@ -55,11 +59,12 @@ For supported jobs, CloudHopper:
 
 1. loads a schema-v2 job and resolves its account binding;
 2. scans the local source and evaluates exclusions;
-3. reads Drime destination inventory and compares relevant metadata/hashes;
+3. reads Drime inventory and uses exact-entry verification for same-size files;
 4. builds a plan containing transfers, conflicts, folder creation, issues, and sync
    deletion candidates;
 5. requires applicable confirmations;
-6. uses rclone for file bytes and Drime trash operations for confirmed sync candidates.
+6. uses rclone for file bytes, verifies uploads with PyDrime when enabled, and uses
+   Drime trash operations for confirmed sync candidates.
 
 The CLI `job run` plans immediately before execution. The TUI exposes a plan for review
 before the user chooses Run. Plans are review boundaries, not transactions.

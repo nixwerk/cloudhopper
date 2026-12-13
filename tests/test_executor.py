@@ -14,7 +14,12 @@ from cloudhopper.errors import (
     WorkspaceNotFoundError,
 )
 from cloudhopper.executor import BackupExecutor
-from cloudhopper.jobs.models import BackupProfile, DrimeDestination, LocalSource
+from cloudhopper.jobs.models import (
+    BackupProfile,
+    ComparisonSpec,
+    DrimeDestination,
+    LocalSource,
+)
 from cloudhopper.models import Location
 from cloudhopper.planner import (
     BackupPlan,
@@ -25,6 +30,7 @@ from cloudhopper.planner import (
 from cloudhopper.providers.drime import (
     RemoteFileRef,
     RemoteFolderRef,
+    RemoteIntegrityVerification,
     WorkspaceRef,
 )
 
@@ -38,7 +44,9 @@ class FakeDrime:
         self.resolve_calls = []
         self.ensure_calls = []
         self.inventory_files = ()
-        self.integrity_result = "unknown"
+        self.integrity_result = None
+        self.integrity_calls = []
+        self.call_order = []
         self.mtime_calls = []
         self.mtime_error = False
 
@@ -63,10 +71,17 @@ class FakeDrime:
     async def list_inventory_recursive(self, workspace_id, folder_id):
         return SimpleNamespace(files=self.inventory_files, folders=())
 
-    async def verify_hash(self, entry_id, sha256):
-        return self.integrity_result
+    async def verify_integrity(self, entry_id, expected_sha256):
+        self.integrity_calls.append((entry_id, expected_sha256))
+        self.call_order.append("integrity")
+        if self.integrity_result is not None:
+            return self.integrity_result
+        return RemoteIntegrityVerification(
+            entry_id, expected_sha256, expected_sha256, "verified"
+        )
 
     async def set_client_mtime(self, entry_id, epoch_ms):
+        self.call_order.append("mtime")
         self.mtime_calls.append((entry_id, epoch_ms))
         if self.mtime_error:
             raise DrimeServiceError("metadata unavailable")
@@ -114,7 +129,7 @@ class FakeCredentialResolver:
         return "secret-token"
 
 
-def _profile(root):
+def _profile(root, *, verify=True):
     return BackupProfile(
         schema_version=1,
         profile_id="profile-1",
@@ -123,6 +138,7 @@ def _profile(root):
         destination=DrimeDestination(
             "env:DRIME_TOKEN", 123, "workspace", "backup/my_pc"
         ),
+        comparison=ComparisonSpec(verify_after_transfer=verify),
     )
 
 
@@ -308,7 +324,7 @@ def test_execute_verifies_upload_repairs_mtime_and_emits_phases(tmp_path):
     plan = _plan(profile, files=(planned,))
     drime = FakeDrime()
     drime.inventory_files = (
-        RemoteFileRef(55, "file.txt", planned.size, "a" * 64, None),
+        RemoteFileRef(55, "file.txt", planned.size, "b" * 64, None),
     )
     rclone = FakeRclone()
     events = []
@@ -319,6 +335,8 @@ def test_execute_verifies_upload_repairs_mtime_and_emits_phases(tmp_path):
     assert result.files[0].state == "metadata_repaired"
     assert result.files[0].verified is True
     assert result.files[0].metadata_repaired is True
+    assert drime.integrity_calls == [(55, planned.local_sha256)]
+    assert drime.call_order == ["integrity", "mtime"]
     assert drime.mtime_calls == [(55, planned.mtime_ns // 1_000_000)]
     assert rclone.copy_calls[0][2] == ("file.txt",)
     phases = [event.phase.value for event in events]
@@ -333,31 +351,133 @@ def test_execute_verifies_upload_repairs_mtime_and_emits_phases(tmp_path):
         "DONE",
     ]
     assert any(event.message == "rclone progress" for event in events)
+    assert any(
+        event.message == "Verifying uploaded files with Drime" for event in events
+    )
 
 
-def test_execute_verification_mismatch_and_size_mismatch_fail(tmp_path):
+def test_execute_semantic_mismatch_fails_with_evidence(tmp_path):
     source = tmp_path / "file.txt"
     source.write_text("payload")
-    profile = _profile(tmp_path)
     planned = _upload_file(source)
-    plan = _plan(profile, files=(planned,))
+    plan = _plan(_profile(tmp_path), files=(planned,))
+    drime = FakeDrime()
+    drime.inventory_files = (
+        RemoteFileRef(55, "file.txt", planned.size, planned.local_sha256, None),
+    )
+    drime.integrity_result = RemoteIntegrityVerification(
+        55, planned.local_sha256, "b" * 64, "mismatch"
+    )
 
-    for remote in (
+    with pytest.raises(
+        VerificationError, match="uploaded file integrity mismatch"
+    ) as caught:
+        asyncio.run(_executor(drime, FakeRclone()).execute(plan))
+
+    assert "entry ID: 55" in str(caught.value)
+    assert f"expected: {planned.local_sha256}" in str(caught.value)
+    assert f"server:   {'b' * 64}" in str(caught.value)
+    assert drime.integrity_calls == [(55, planned.local_sha256)]
+    assert drime.mtime_calls == []
+
+
+def test_execute_size_mismatch_fails_before_integrity_call(tmp_path):
+    source = tmp_path / "file.txt"
+    source.write_text("payload")
+    planned = _upload_file(source)
+    plan = _plan(_profile(tmp_path), files=(planned,))
+    drime = FakeDrime()
+    drime.inventory_files = (
+        RemoteFileRef(55, "file.txt", planned.size + 1, planned.local_sha256, None),
+    )
+
+    with pytest.raises(VerificationError, match="uploaded file size mismatch"):
+        asyncio.run(_executor(drime, FakeRclone()).execute(plan))
+
+    assert drime.integrity_calls == []
+
+
+def test_execute_unverified_result_fails_before_mtime_repair(tmp_path):
+    source = tmp_path / "file.txt"
+    source.write_text("payload")
+    planned = _upload_file(source)
+    plan = _plan(_profile(tmp_path), files=(planned,))
+    drime = FakeDrime()
+    drime.inventory_files = (
+        RemoteFileRef(55, "file.txt", planned.size, planned.local_sha256, None),
+    )
+    drime.integrity_result = RemoteIntegrityVerification(
+        55, planned.local_sha256, None, "unverified", "server hash unavailable"
+    )
+
+    with pytest.raises(
+        VerificationError, match="uploaded file could not be verified"
+    ) as caught:
+        asyncio.run(_executor(drime, FakeRclone()).execute(plan))
+
+    assert "entry ID: 55" in str(caught.value)
+    assert "reason: server hash unavailable" in str(caught.value)
+    assert drime.integrity_calls == [(55, planned.local_sha256)]
+    assert drime.mtime_calls == []
+
+
+def test_execute_verification_disabled_makes_no_integrity_call(tmp_path):
+    source = tmp_path / "file.txt"
+    source.write_text("payload")
+    planned = _upload_file(source)
+    plan = _plan(_profile(tmp_path, verify=False), files=(planned,))
+    drime = FakeDrime()
+    drime.inventory_files = (
         RemoteFileRef(55, "file.txt", planned.size, "b" * 64, None),
-        RemoteFileRef(55, "file.txt", planned.size + 1, "a" * 64, None),
-    ):
-        drime = FakeDrime()
-        drime.inventory_files = (remote,)
-        with pytest.raises(VerificationError):
-            asyncio.run(_executor(drime, FakeRclone()).execute(plan))
+    )
+    events = []
+
+    result = asyncio.run(
+        _executor(drime, FakeRclone()).execute(plan, on_event=events.append)
+    )
+
+    assert result.files[0].verified is None
+    assert result.files[0].message == "verification disabled"
+    assert result.warnings == ("post-upload verification disabled: file.txt",)
+    assert result.status == "completed_with_warnings"
+    assert drime.integrity_calls == []
+    assert any(
+        event.message == "Post-transfer verification disabled" for event in events
+    )
 
 
-def test_execute_reports_unknown_hash_and_mtime_repair_failure(tmp_path):
+def test_execute_rejects_duplicate_and_unsafe_fresh_remote_paths(tmp_path):
     source = tmp_path / "file.txt"
     source.write_text("payload")
-    profile = _profile(tmp_path)
     planned = _upload_file(source)
-    plan = _plan(profile, files=(planned,))
+    plan = _plan(_profile(tmp_path), files=(planned,))
+
+    cases = [
+        (
+            (
+                RemoteFileRef(55, "file.txt", planned.size, None, None),
+                RemoteFileRef(56, "file.txt", planned.size, None, None),
+            ),
+            "duplicate file path",
+        ),
+        (
+            (RemoteFileRef(55, "../file.txt", planned.size, None, None),),
+            "unsafe file path",
+        ),
+    ]
+    for inventory_files, reason in cases:
+        drime = FakeDrime()
+        drime.inventory_files = inventory_files
+        with pytest.raises(VerificationError, match=reason):
+            asyncio.run(_executor(drime, FakeRclone()).execute(plan))
+        assert drime.integrity_calls == []
+
+
+def test_execute_reports_metadata_repair_failure_after_verification(tmp_path):
+    source = tmp_path / "file.txt"
+    source.write_text("payload")
+    planned = _upload_file(source)
+    plan = _plan(_profile(tmp_path), files=(planned,))
     drime = FakeDrime()
     drime.inventory_files = (RemoteFileRef(55, "file.txt", planned.size, None, None),)
     drime.mtime_error = True
@@ -366,9 +486,10 @@ def test_execute_reports_unknown_hash_and_mtime_repair_failure(tmp_path):
 
     assert result.status == "completed_with_warnings"
     assert result.files[0].state == "metadata_repair_failed"
-    assert result.files[0].verified is None
+    assert result.files[0].verified is True
     assert result.files[0].metadata_repaired is False
-    assert len(result.warnings) == 2
+    assert len(result.warnings) == 1
+    assert drime.call_order == ["integrity", "mtime"]
 
 
 def test_preflight_reuses_the_builder_resolved_credential(tmp_path):

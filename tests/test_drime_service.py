@@ -4,13 +4,14 @@ from types import SimpleNamespace
 import pytest
 
 from cloudhopper.errors import (
-    DrimeAuthenticationError as CloudDrimeAuthenticationError,
-)
-from cloudhopper.errors import (
+    DestinationResolutionError,
     DrimeResponseError,
     DrimeServiceError,
 )
-from cloudhopper.providers.drime import DrimeService
+from cloudhopper.errors import (
+    DrimeAuthenticationError as CloudDrimeAuthenticationError,
+)
+from cloudhopper.providers.drime import DrimeService, RemoteIntegrityVerification
 
 
 class FakeManager:
@@ -42,7 +43,9 @@ class FakeClient:
         self.path_calls = []
         self.recursive_calls = []
         self.file_entry = None
-        self.integrity_response = None
+        self.integrity_verification = None
+        self.integrity_calls = []
+        self.integrity_error = None
         self.metadata_calls = []
         self.trash_calls = []
 
@@ -54,11 +57,6 @@ class FakeClient:
         assert workspace_id == 123
         return self.file_entry
 
-    def verify_file_integrity(self, entry_id, sha256):
-        assert entry_id == 41
-        assert sha256 == "a" * 64
-        return self.integrity_response
-
     def set_file_metadata(self, entry_id, *, last_modified):
         self.metadata_calls.append((entry_id, last_modified))
         return {"status": "updated"}
@@ -66,6 +64,17 @@ class FakeClient:
     def delete_file_entries(self, entry_ids, *, delete_forever, workspace_id):
         self.trash_calls.append((entry_ids, delete_forever, workspace_id))
         return {"status": "trashed"}
+
+
+class FakeIntegrityService:
+    def __init__(self, client):
+        self.client = client
+
+    def verify_entry(self, entry_id, expected_sha256):
+        self.client.integrity_calls.append((entry_id, expected_sha256))
+        if self.client.integrity_error is not None:
+            raise self.client.integrity_error
+        return self.client.integrity_verification
 
 
 def _entry(**values):
@@ -82,8 +91,12 @@ def _entry(**values):
     return SimpleNamespace(**defaults)
 
 
-def _service(client):
-    return DrimeService(client=client, manager_factory=FakeManager)
+def _service(client, *, integrity_service_factory=None):
+    return DrimeService(
+        client=client,
+        manager_factory=FakeManager,
+        integrity_service_factory=integrity_service_factory,
+    )
 
 
 def test_workspace_list_normalizes_and_sorts_stable_ids():
@@ -217,33 +230,65 @@ def test_get_file_entry_unwraps_pydrime_response():
 
 
 @pytest.mark.parametrize(
-    "response, expected",
+    ("status", "server_sha256", "reason"),
     [
-        (True, "match"),
-        (False, "mismatch"),
-        ({"valid": True}, "match"),
-        ({"valid": False}, "mismatch"),
-        ({"status": "verified"}, "match"),
-        ({"status": "mismatch"}, "mismatch"),
-        ({}, "unknown"),
-        ({"valid": "yes"}, "unknown"),
-        ({"success": True}, "unknown"),
-        ({"valid": True, "match": False}, "unknown"),
-        (None, "unknown"),
+        ("verified", "b" * 64, None),
+        ("mismatch", "c" * 64, None),
+        ("unverified", None, "server hash unavailable"),
     ],
 )
-def test_integrity_response_parser_is_conservative(response, expected):
-    assert DrimeService.parse_integrity_response(response) == expected
-
-
-def test_hash_verification_and_mtime_metadata_use_public_api():
+def test_integrity_verification_preserves_pydrime_semantics(
+    status, server_sha256, reason
+):
     client = FakeClient()
-    client.integrity_response = {"valid": True}
-    service = _service(client)
+    client.integrity_verification = SimpleNamespace(
+        entry_id=41,
+        expected_sha256="a" * 64,
+        server_sha256=server_sha256,
+        status=SimpleNamespace(value=status),
+        reason=reason,
+    )
+    service = _service(client, integrity_service_factory=FakeIntegrityService)
 
-    assert asyncio.run(service.verify_hash(41, "a" * 64)) == "match"
+    verification = asyncio.run(service.verify_integrity(41, "a" * 64))
+
+    assert verification == RemoteIntegrityVerification(
+        entry_id=41,
+        expected_sha256="a" * 64,
+        server_sha256=server_sha256,
+        status=status,
+        reason=reason,
+    )
+    assert verification.verified is (status == "verified")
+    assert client.integrity_calls == [(41, "a" * 64)]
+
+
+def test_integrity_verification_rejects_unsupported_status():
+    client = FakeClient()
+    client.integrity_verification = SimpleNamespace(
+        status=SimpleNamespace(value="unknown")
+    )
+    service = _service(client, integrity_service_factory=FakeIntegrityService)
+
+    with pytest.raises(DrimeResponseError, match="unsupported integrity status"):
+        asyncio.run(service.verify_integrity(41, "a" * 64))
+
+
+def test_integrity_verification_and_mtime_metadata_use_public_api():
+    client = FakeClient()
+    client.integrity_verification = SimpleNamespace(
+        entry_id=41,
+        expected_sha256="a" * 64,
+        server_sha256="a" * 64,
+        status=SimpleNamespace(value="verified"),
+        reason=None,
+    )
+    service = _service(client, integrity_service_factory=FakeIntegrityService)
+
+    assert asyncio.run(service.verify_integrity(41, "a" * 64)).verified
     asyncio.run(service.set_client_mtime(41, 1712345678000))
 
+    assert client.integrity_calls == [(41, "a" * 64)]
     assert client.metadata_calls == [(41, 1712345678000)]
 
 
@@ -281,3 +326,26 @@ def test_unexpected_provider_errors_are_redacted():
         asyncio.run(_service(Client()).list_workspaces())
 
     assert token not in str(caught.value)
+
+
+def test_integrity_service_errors_are_typed_and_redacted():
+    class DrimeAuthenticationError(Exception):
+        pass
+
+    class DrimeNotFoundError(Exception):
+        pass
+
+    client = FakeClient()
+    service = _service(client, integrity_service_factory=FakeIntegrityService)
+    failures = [
+        (DrimeAuthenticationError("token-secret"), CloudDrimeAuthenticationError),
+        (DrimeNotFoundError("provider-private detail"), DestinationResolutionError),
+        (RuntimeError("token-secret"), DrimeServiceError),
+    ]
+
+    for provider_error, expected_error in failures:
+        client.integrity_error = provider_error
+        with pytest.raises(expected_error) as caught:
+            asyncio.run(service.verify_integrity(41, "a" * 64))
+        assert "token-secret" not in str(caught.value)
+        assert "provider-private detail" not in str(caught.value)

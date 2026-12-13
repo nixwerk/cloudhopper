@@ -2,8 +2,6 @@ import asyncio
 import hashlib
 from types import SimpleNamespace
 
-import pytest
-
 from cloudhopper.errors import HashingError
 from cloudhopper.jobs.models import (
     BackupProfile,
@@ -17,7 +15,11 @@ from cloudhopper.jobs.models import (
     OperationSpec,
 )
 from cloudhopper.planner import BackupPlanner, PlannedAction
-from cloudhopper.providers.drime import RemoteFileRef, RemoteInventory
+from cloudhopper.providers.drime import (
+    RemoteFileRef,
+    RemoteIntegrityVerification,
+    RemoteInventory,
+)
 from cloudhopper.scanner import ScanWarning, SourceScan
 
 
@@ -43,9 +45,14 @@ class FakeDrime:
         self.inventory_calls.append((workspace_id, folder_id))
         return self.inventory
 
-    async def verify_hash(self, entry_id, sha256):
-        self.verification_calls.append((entry_id, sha256))
-        return self.integrity.get(entry_id, "unknown")
+    async def verify_integrity(self, entry_id, expected_sha256):
+        self.verification_calls.append((entry_id, expected_sha256))
+        return self.integrity.get(
+            entry_id,
+            RemoteIntegrityVerification(
+                entry_id, expected_sha256, None, "unverified", "no test result"
+            ),
+        )
 
 
 def _profile(root, *, excludes=(), verify=True, destination="backup/dest"):
@@ -114,7 +121,15 @@ def test_sync_job_plans_only_nonexcluded_remote_only_deletion_candidates(tmp_pat
         filters=FilterSpec(("/.git/",)),
     )
 
-    plan = _plan(profile, FakeDrime(inventory))
+    drime = FakeDrime(
+        inventory,
+        integrity={
+            1: RemoteIntegrityVerification(
+                1, _sha256(content), _sha256(content), "verified"
+            )
+        },
+    )
+    plan = _plan(profile, drime)
 
     assert plan.sync
     assert plan.can_run
@@ -138,58 +153,71 @@ def test_missing_destination_plans_uploads_and_only_missing_folder_segments(tmp_
     assert plan.can_run
 
 
-def test_equal_sha_skips_and_different_sha_uploads(tmp_path):
+def test_same_size_comparison_ignores_metadata_hashes(tmp_path):
     (tmp_path / "equal.bin").write_bytes(b"same")
     (tmp_path / "changed.bin").write_bytes(b"new!")
     inventory = RemoteInventory(
         files=(
-            _remote("equal.bin", 4, _sha256(b"same"), 10),
-            _remote("changed.bin", 4, _sha256(b"old!"), 11),
+            _remote("equal.bin", 4, _sha256(b"wrong"), 10),
+            _remote("changed.bin", 4, _sha256(b"new!"), 11),
         ),
         folders=(),
     )
-    drime = FakeDrime(inventory)
+    drime = FakeDrime(
+        inventory,
+        integrity={
+            10: RemoteIntegrityVerification(
+                10, _sha256(b"same"), _sha256(b"same"), "verified"
+            ),
+            11: RemoteIntegrityVerification(
+                11, _sha256(b"new!"), _sha256(b"old!"), "mismatch"
+            ),
+        },
+    )
 
     plan = _plan(_profile(tmp_path), drime)
 
     by_path = {file.relative_path: file for file in plan.files}
     assert by_path["equal.bin"].action is PlannedAction.SKIP
     assert by_path["changed.bin"].action is PlannedAction.UPLOAD
-    assert by_path["equal.bin"].reason == "sha256 match"
-    assert by_path["changed.bin"].reason == "sha256 mismatch"
-    assert drime.verification_calls == []
-    assert drime.inventory_calls == [(123, 77)]
+    assert by_path["equal.bin"].reason == "server-verified SHA-256 match"
+    assert by_path["changed.bin"].reason == "server-verified SHA-256 mismatch"
+    assert by_path["equal.bin"].local_sha256 == _sha256(b"same")
+    assert by_path["equal.bin"].remote_sha256 == _sha256(b"same")
+    assert by_path["changed.bin"].remote_sha256 == _sha256(b"old!")
+    assert set(drime.verification_calls) == {
+        (10, _sha256(b"same")),
+        (11, _sha256(b"new!")),
+    }
     assert plan.can_run
 
 
-@pytest.mark.parametrize(
-    ("integrity", "expected_action", "expected_reason"),
-    [
-        ("match", PlannedAction.SKIP, "provider integrity match"),
-        ("mismatch", PlannedAction.UPLOAD, "provider integrity mismatch"),
-        ("unknown", PlannedAction.UPLOAD, "remote equality unknown"),
-    ],
-)
-def test_unknown_remote_hash_uses_conservative_integrity_result(
-    tmp_path, integrity, expected_action, expected_reason
-):
+def test_unverified_remote_equality_is_a_blocking_conflict(tmp_path):
     content = b"same size"
     (tmp_path / "data.bin").write_bytes(content)
     drime = FakeDrime(
         RemoteInventory(
-            files=(_remote("data.bin", len(content), None, 42),), folders=()
+            files=(_remote("data.bin", len(content), _sha256(content), 42),),
+            folders=(),
         ),
-        integrity={42: integrity},
+        integrity={
+            42: RemoteIntegrityVerification(
+                42, _sha256(content), None, "unverified", "server hash unavailable"
+            )
+        },
     )
 
     plan = _plan(_profile(tmp_path), drime)
 
     planned = plan.files[0]
-    assert planned.action is expected_action
-    assert planned.reason == expected_reason
+    assert planned.action is PlannedAction.CONFLICT
+    assert planned.reason == (
+        "remote equality could not be verified: server hash unavailable"
+    )
     assert planned.local_sha256 == _sha256(content)
+    assert planned.remote_sha256 is None
     assert drime.verification_calls == [(42, _sha256(content))]
-    assert plan.can_run
+    assert not plan.can_run
 
 
 def test_size_mismatch_uploads_without_provider_comparison(tmp_path):

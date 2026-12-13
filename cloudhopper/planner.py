@@ -3,18 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Callable, Literal
 
-from cloudhopper.errors import (
-    DrimeAuthenticationError,
-    DrimeDependencyError,
-    DrimeServiceError,
-    HashingError,
-)
+from cloudhopper.errors import HashingError
 from cloudhopper.filters import ExclusionMatcher
 from cloudhopper.hashing import HashSnapshot, hash_file
 from cloudhopper.jobs.models import (
@@ -409,52 +403,35 @@ class BackupPlanner:
                 "local file hash unavailable",
                 remote=remote,
             )
-
-        remote_sha256 = _valid_sha256(remote.file_hash)
-        if remote_sha256 is not None:
-            if snapshot.sha256 == remote_sha256:
-                return self._planned(
-                    entry,
-                    PlannedAction.SKIP,
-                    "sha256 match",
-                    snapshot=snapshot,
-                    remote=remote,
-                    remote_sha256=remote_sha256,
-                )
-            return self._planned(
-                entry,
-                PlannedAction.UPLOAD,
-                "sha256 mismatch",
-                snapshot=snapshot,
-                remote=remote,
-                remote_sha256=remote_sha256,
-            )
-
-        try:
-            integrity = await self.drime.verify_hash(remote.id, snapshot.sha256)
-        except (DrimeAuthenticationError, DrimeDependencyError):
-            raise
-        except DrimeServiceError:
-            integrity = "unknown"
-        if integrity == "match":
+        verification = await self.drime.verify_integrity(remote.id, snapshot.sha256)
+        if verification.status == "verified":
             return self._planned(
                 entry,
                 PlannedAction.SKIP,
-                "provider integrity match",
+                "server-verified SHA-256 match",
                 snapshot=snapshot,
                 remote=remote,
+                remote_sha256=verification.server_sha256,
             )
-        reason = (
-            "provider integrity mismatch"
-            if integrity == "mismatch"
-            else "remote equality unknown"
-        )
+        if verification.status == "mismatch":
+            return self._planned(
+                entry,
+                PlannedAction.UPLOAD,
+                "server-verified SHA-256 mismatch",
+                snapshot=snapshot,
+                remote=remote,
+                remote_sha256=verification.server_sha256,
+            )
+        reason = "remote equality could not be verified"
+        if verification.reason:
+            reason += f": {verification.reason}"
         return self._planned(
             entry,
-            PlannedAction.UPLOAD,
+            PlannedAction.CONFLICT,
             reason,
             snapshot=snapshot,
             remote=remote,
+            remote_sha256=verification.server_sha256,
         )
 
     async def _hash_if_needed(
@@ -538,12 +515,6 @@ def _backup_profile_for_job(
         ),
     )
     return profile, destination.account_id, job.operation.mode == "sync"
-
-
-def _valid_sha256(value: str | None) -> str | None:
-    if value is None or re.fullmatch(r"[0-9a-fA-F]{64}", value) is None:
-        return None
-    return value.lower()
 
 
 def _safe_relative_path(value: str) -> str:

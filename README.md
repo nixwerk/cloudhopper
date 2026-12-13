@@ -16,7 +16,8 @@ represented in a job, but are not supported by the current plan/run workflow.
 
 - Keyboard-driven, responsive two-pane terminal interface.
 - rclone-based remote browsing and generic file-byte transfer.
-- Drime-aware planning and recoverable trash handling for confirmed sync candidates.
+- Drime-aware planning, exact-entry SHA-256 integrity checks, and recoverable trash
+  handling for confirmed sync candidates.
 - Portable schema-v2 jobs with import/export, exclusions, comparison settings, and
   explicit run safeguards.
 - Credential references backed by environment variables or optional VaultConfig.
@@ -27,7 +28,9 @@ represented in a job, but are not supported by the current plan/run workflow.
 - rclone installed separately.
 - A real terminal for the full-screen interface.
 
-Drime support requires the optional `pydrime` integration. VaultConfig is optional.
+Drime support requires the optional `pydrime` integration with the exact-entry integrity
+API. `cloudhopper doctor` reports whether that capability is available. VaultConfig is
+optional.
 
 ## Install
 

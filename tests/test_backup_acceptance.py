@@ -25,6 +25,7 @@ from cloudhopper.planner import BackupPlanner, PlannedAction
 from cloudhopper.providers.drime import (
     RemoteFileRef,
     RemoteFolderRef,
+    RemoteIntegrityVerification,
     RemoteInventory,
     WorkspaceRef,
 )
@@ -34,6 +35,7 @@ class FakeDrime:
     def __init__(self):
         self.workspaces = [WorkspaceRef(123, "workspace")]
         self.existing_paths = {"backup", "backup/my_pc"}
+        self.contents = {"remote-only.txt": b"remote"}
         self.files = {
             "remote-only.txt": RemoteFileRef(
                 90, "remote-only.txt", 6, hashlib.sha256(b"remote").hexdigest(), None
@@ -66,11 +68,13 @@ class FakeDrime:
         self.inventory_calls.append((workspace_id, folder_id))
         return RemoteInventory(tuple(self.files.values()), ())
 
-    async def verify_hash(self, entry_id: int, sha256: str):
+    async def verify_integrity(self, entry_id: int, expected_sha256: str):
         remote = next(file for file in self.files.values() if file.id == entry_id)
-        if remote.file_hash is None:
-            return "unknown"
-        return "match" if remote.file_hash == sha256 else "mismatch"
+        server_sha256 = hashlib.sha256(self.contents[remote.relative_path]).hexdigest()
+        status = "verified" if server_sha256 == expected_sha256 else "mismatch"
+        return RemoteIntegrityVerification(
+            entry_id, expected_sha256, server_sha256, status
+        )
 
     async def set_client_mtime(self, entry_id: int, epoch_ms: int):
         remote = next(file for file in self.files.values() if file.id == entry_id)
@@ -105,6 +109,7 @@ class FakeRclone:
         self.copy_calls.append((source_root, destination, paths, dict(extra_env or {})))
         for relative_path in paths:
             content = (source_root / relative_path).read_bytes()
+            self.drime.contents[relative_path] = content
             existing = self.drime.files.get(relative_path)
             if existing is None:
                 file_id = self.drime.next_file_id
@@ -198,9 +203,14 @@ def test_saved_profile_backup_skips_unchanged_files_and_uploads_same_size_change
     assert len(rclone.copy_calls) == 1
 
     (source / "data.txt").write_bytes(b"bravo")
+    drime.files["data.txt"] = replace(
+        drime.files["data.txt"],
+        file_hash=hashlib.sha256(b"bravo").hexdigest(),
+    )
+    assert drime.contents["data.txt"] == b"alpha"
     changed_plan = asyncio.run(planner.plan(loaded_profile))
     assert [file.relative_path for file in changed_plan.upload_files] == ["data.txt"]
-    assert changed_plan.upload_bytes == len(b"bravo")
+    assert changed_plan.files[0].remote_sha256 == hashlib.sha256(b"alpha").hexdigest()
     assert changed_plan.files[0].action is PlannedAction.UPLOAD
     changed_result = asyncio.run(executor.execute(changed_plan))
 
