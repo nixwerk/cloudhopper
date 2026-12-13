@@ -67,12 +67,12 @@ class PlanIssue:
     message: str
     blocks_run: bool = True
 
+
 @dataclass(frozen=True)
 class PlannedDeletion:
     relative_path: str
     remote_entry_id: int
     size: int
-
 
 
 @dataclass(frozen=True)
@@ -199,9 +199,7 @@ class BackupPlanner:
             sync
             and not any(issue.blocks_run for issue in issues)
             and not conflicts
-            and not any(
-                file.action is PlannedAction.CONFLICT for file in planned_files
-            )
+            and not any(file.action is PlannedAction.CONFLICT for file in planned_files)
         ):
             local_paths = {entry.relative_path for entry in scan.included_files}
             deletion_candidates = tuple(
@@ -209,9 +207,7 @@ class BackupPlanner:
                 for path, remote in sorted(remote_files.items())
                 if path not in local_paths
                 and not _path_is_excluded(matcher, path)
-                and not any(
-                    parent in local_paths for parent in _parent_paths(path)
-                )
+                and not any(parent in local_paths for parent in _parent_paths(path))
             )
         planned_files.sort(key=lambda file: file.relative_path)
         conflicts.sort(key=lambda conflict: (conflict.relative_path, conflict.reason))
@@ -563,11 +559,11 @@ def _parent_paths(path: str) -> tuple[str, ...]:
     parts = path.split("/")
     return tuple("/".join(parts[:index]) for index in range(1, len(parts)))
 
+
 def _path_is_excluded(matcher: ExclusionMatcher, path: str) -> bool:
     return matcher.is_excluded(path) or any(
         matcher.is_excluded(parent, is_dir=True) for parent in _parent_paths(path)
     )
-
 
 
 def _matches_scanned_entry(snapshot: HashSnapshot, entry: ScannedEntry) -> bool:

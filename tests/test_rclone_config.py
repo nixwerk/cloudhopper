@@ -52,8 +52,6 @@ def test_ephemeral_remote_uses_portable_name_and_env_only_token(tmp_path):
     assert remote.warning is None
 
 
-
-
 def test_endpoint_provisioning_uses_account_identity_and_workspace(tmp_path):
     provisioner = RcloneRemoteProvisioner(RcloneRunner("not-installed"))
     first_endpoint = DrimeEndpoint("drime-personal", 123, "home", "backup")
@@ -68,6 +66,7 @@ def test_endpoint_provisioning_uses_account_identity_and_workspace(tmp_path):
     workspace_key = f"RCLONE_CONFIG_{home.name.upper()}_WORKSPACE_ID"
     assert home.extra_env[workspace_key] == "123"
     assert work.extra_env[workspace_key] == "456"
+
 
 def test_managed_config_preserves_other_remotes_and_warns_about_token(tmp_path):
     config_path = tmp_path / "rclone.conf"

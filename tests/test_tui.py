@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -43,15 +44,12 @@ def _saved_profile(source: Path) -> BackupProfile:
     )
 
 
-
 def _portable_job(
     source: Path, *, mode: str = "copy", direction: str = "left-to-right"
 ) -> JobProfile:
     local = LocalEndpoint(source)
     drime = DrimeEndpoint("drime-work", 123, "notebook", "backups/project")
-    left, right = (
-        (local, drime) if direction == "left-to-right" else (drime, local)
-    )
+    left, right = (local, drime) if direction == "left-to-right" else (drime, local)
     return JobProfile(
         schema_version=2,
         profile_id="portable-job",
@@ -61,6 +59,7 @@ def _portable_job(
         operation=OperationSpec(mode=mode, direction=direction),
         filters=FilterSpec(("*.tmp",)),
     )
+
 
 def test_tui_installs_color_style_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("NO_COLOR", raising=False)
@@ -127,9 +126,7 @@ def test_input_shortcut_help_overrides_navigation_and_prioritizes_enter(tmp_path
     assert "[Backspace] delete" in help_line
     assert "Tab pane" not in help_line
 
-    prompt = InputPrompt(
-        "Destination path", "", enter_action="preview path"
-    )
+    prompt = InputPrompt("Destination path", "", enter_action="preview path")
     narrow_help = app._fit_input_shortcut_help(prompt, 49)
     assert "[Enter] preview path" in narrow_help
     assert "[Esc] cancel" in narrow_help
@@ -162,9 +159,16 @@ def test_help_screen_lists_shortcuts_by_category(tmp_path):
     app.mode = "help"
     text = "".join(fragment[1] for fragment in app._render())
 
-    assert text.index("Navigation") < text.index("Actions") < text.index("Application")
+    assert text.index("Navigation") < text.index("Actions") < text.index("Jobs")
+    assert text.index("Jobs") < text.index("Application")
     assert "c, F5" in text
+    assert "P             plan loaded job" in text
+    assert "R             run reviewed plan" not in text
     assert "Any key closes help." in text
+
+    app.backup_plan = SimpleNamespace(can_run=True)
+    text = "".join(fragment[1] for fragment in app._render())
+    assert "R             run reviewed plan" in text
 
 
 def test_status_footer_and_separator_fill_terminal_width(tmp_path):
@@ -178,7 +182,7 @@ def test_status_footer_and_separator_fill_terminal_width(tmp_path):
     assert len(separator[1].rstrip("\n")) == 50
     assert status[0] == "class:status"
     assert len(status[1]) == 50
-    assert status[1].startswith(" STATUS  ")
+    assert status[1].startswith(" INFO  ")
     assert "…" in status[1]
 
 
@@ -194,9 +198,7 @@ def test_browser_pane_headers_use_full_width_semantic_styles(tmp_path, monkeypat
 
     fragments = list(app._render())
     active = next(
-        text
-        for style, text in fragments
-        if style == "class:pane-active-header"
+        text for style, text in fragments if style == "class:pane-active-header"
     )
     inactive = next(
         text for style, text in fragments if style == "class:pane-inactive-header"
@@ -209,9 +211,7 @@ def test_browser_pane_headers_use_full_width_semantic_styles(tmp_path, monkeypat
     app.active_index = 1
     fragments = list(app._render())
     active = next(
-        text
-        for style, text in fragments
-        if style == "class:pane-active-header"
+        text for style, text in fragments if style == "class:pane-active-header"
     )
     inactive = next(
         text for style, text in fragments if style == "class:pane-inactive-header"
@@ -226,9 +226,7 @@ def test_browser_pane_headers_use_full_width_semantic_styles(tmp_path, monkeypat
     )
     fragments = list(app._render())
     active = next(
-        text
-        for style, text in fragments
-        if style == "class:pane-active-header"
+        text for style, text in fragments if style == "class:pane-active-header"
     )
     assert active.startswith("> RIGHT:")
     assert len(active.rstrip("\n")) == 48
@@ -266,8 +264,7 @@ def test_browser_rows_use_semantic_entry_and_pane_state_styles(tmp_path, monkeyp
     app.left.error = "scan failed"
     fragments = list(app._render())
     assert any(
-        style == "class:muted" and "[loading]" in text
-        for style, text in fragments
+        style == "class:muted" and "[loading]" in text for style, text in fragments
     )
     error = next(text for style, text in fragments if style == "class:error")
     assert error.startswith("  ! scan failed")
@@ -276,8 +273,7 @@ def test_browser_rows_use_semantic_entry_and_pane_state_styles(tmp_path, monkeyp
     app.left.error = None
     fragments = list(app._render())
     assert any(
-        style == "class:muted" and "[empty]" in text
-        for style, text in fragments
+        style == "class:muted" and "[empty]" in text for style, text in fragments
     )
 
 
@@ -812,9 +808,7 @@ def test_render_empty_secret_shows_only_caret(tmp_path):
     assert ("class:input-caret", "▌") in fragments
 
 
-def test_long_input_keeps_right_edge_and_caret_at_50_columns(
-    tmp_path, monkeypatch
-):
+def test_long_input_keeps_right_edge_and_caret_at_50_columns(tmp_path, monkeypatch):
     import cloudhopper.tui.app as tui_app
 
     monkeypatch.setattr(
@@ -855,8 +849,7 @@ def test_non_browser_screens_use_semantic_selection_and_validation_styles(tmp_pa
     app.remote_account_statuses = {account.id: "credential unavailable"}
     fragments = list(app._render())
     assert any(
-        style == "class:selection" and "Style Test" in text
-        for style, text in fragments
+        style == "class:selection" and "Style Test" in text for style, text in fragments
     )
     assert any(
         style == "class:warning" and "credential unavailable" in text
@@ -887,8 +880,7 @@ def test_non_browser_screens_use_semantic_selection_and_validation_styles(tmp_pa
     )
     fragments = list(blocked._render())
     assert any(
-        style == "class:error" and "Run blocked:" in text
-        for style, text in fragments
+        style == "class:error" and "Run blocked:" in text for style, text in fragments
     )
 
     completed = _review_app(tmp_path / "completed")
@@ -1092,6 +1084,7 @@ def _job_library_app(tmp_path, profile=None):
     app.mode = "job-library"
     return app, store
 
+
 def test_job_library_lists_saved_profiles(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -1130,7 +1123,6 @@ def test_loading_saved_job_prepares_review_without_running(tmp_path):
     assert app.backup_run_loading is False
     assert app.backup_result is None
     assert "no transfer started" in app.status
-
 
 
 def test_loading_unmatched_legacy_job_prompts_for_endpoint_rebind(tmp_path):
@@ -1204,6 +1196,7 @@ def test_loading_portable_job_reports_actionable_missing_endpoint(tmp_path):
     assert app.left.location == Location.local(missing_source)
     assert str(missing_source) in app.status
     assert "press E to choose a replacement" in app.status
+
 
 def test_import_adds_profile_to_library_without_running(tmp_path):
     source = tmp_path / "source"
@@ -1289,6 +1282,179 @@ def test_revalidate_checks_source_and_remote_binding_without_mutation(
 
     assert calls == ["env:DRIME_TOKEN", "workspaces", (123, "backup/my_pc")]
     assert "Revalidated saved-job" in app.status
+
+
+def test_settings_renders_each_field_label_once(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app.mode = "settings"
+
+    text = "".join(fragment[1] for fragment in app._render_settings(100))
+
+    for label in (
+        "rclone executable:",
+        "rclone config:",
+        "VaultConfig directory:",
+        "Default provisioning:",
+        "Show hidden files:",
+        "Confirm before run:",
+        "Confirm destructive sync:",
+    ):
+        assert text.count(label) == 1
+    assert "Paths and tools" in text
+    assert "Interface and safety" in text
+
+
+def test_settings_toggle_ui_flags_and_save_them(tmp_path, monkeypatch):
+    config_file = tmp_path / "config" / "config.toml"
+    app = CloudHopperTUI(load_config(path=config_file, data_dir=tmp_path / "data"))
+    monkeypatch.setattr(
+        app.application,
+        "create_background_task",
+        lambda coroutine: coroutine.close(),
+    )
+
+    for index in (4, 5, 6):
+        app.settings_index = index
+        app._start_settings_edit()
+
+    assert not app.config.ui.show_hidden
+    assert not app.config.ui.confirm_before_run
+    assert not app.config.ui.confirm_destructive_sync
+    app._save_settings()
+
+    saved = load_config(path=config_file, data_dir=tmp_path / "data")
+    assert not saved.ui.show_hidden
+    assert not saved.ui.confirm_before_run
+    assert not saved.ui.confirm_destructive_sync
+
+
+def test_run_confirmation_settings_preserve_sync_deletion_gate(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app.loaded_job_profile = SimpleNamespace(operation=SimpleNamespace(mode="copy"))
+    app.backup_plan = SimpleNamespace(can_run=True, deletion_candidates=())
+    app.mode = "job-plan"
+    confirmation_tasks = []
+    app.application = SimpleNamespace(
+        create_background_task=confirmation_tasks.append,
+        invalidate=lambda: None,
+    )
+
+    app._request_loaded_job_run()
+    assert app.job_run_confirm
+    assert any(
+        action.key == "Y" and action.label == "confirm run"
+        for action in app._job_plan_footer_actions()
+    )
+    app._confirm_loaded_job_run()
+    assert not app.job_run_confirm
+    assert len(confirmation_tasks) == 1
+    confirmation_tasks.pop().close()
+    app._cancel_loaded_job_run()
+
+    tasks = []
+    app.application = SimpleNamespace(
+        create_background_task=tasks.append,
+        invalidate=lambda: None,
+    )
+    app.config = replace(
+        app.config,
+        ui=replace(app.config.ui, confirm_before_run=False),
+    )
+    app._request_loaded_job_run()
+    assert not app.job_run_confirm
+    assert len(tasks) == 1
+    tasks.pop().close()
+
+    app.loaded_job_profile = SimpleNamespace(operation=SimpleNamespace(mode="sync"))
+    app.config = replace(
+        app.config,
+        ui=replace(app.config.ui, confirm_destructive_sync=True),
+    )
+    app._request_loaded_job_run()
+    assert app.job_run_confirm
+    app._cancel_loaded_job_run()
+
+    app.config = replace(
+        app.config,
+        ui=replace(
+            app.config.ui,
+            confirm_before_run=False,
+            confirm_destructive_sync=False,
+        ),
+    )
+    app.backup_plan = SimpleNamespace(can_run=True, deletion_candidates=("old.txt",))
+    app._request_loaded_job_run()
+    assert app.job_delete_confirm
+    assert tasks == []
+
+
+def test_hidden_files_setting_filters_browser_entries(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app.config = replace(
+        app.config,
+        ui=replace(app.config.ui, show_hidden=False),
+    )
+
+    class FakeBrowser:
+        async def list_entries(self, location, *, extra_env=None):
+            return [Entry(".hidden", is_dir=False), Entry("visible", is_dir=False)]
+
+    app.browser = FakeBrowser()
+    asyncio.run(app._load(app.left))
+
+    assert [entry.name for entry in app.left.entries] == ["visible"]
+
+
+def test_account_library_is_management_only_and_job_library_has_one_footer(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app.mode = "remote-accounts"
+    account_text = "".join(fragment[1] for fragment in app._render())
+    assert "Accounts" in account_text
+    assert "Enter select" not in account_text
+
+    app.mode = "job-library"
+    job_text = "".join(fragment[1] for fragment in app._render())
+    assert job_text.count("Enter load") == 1
+
+
+def test_new_job_uses_schema_v2_key_and_keeps_c_alias(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    binding_keys = {tuple(binding.keys) for binding in app._bindings.bindings}
+
+    assert ("N",) in binding_keys
+    assert ("C",) in binding_keys
+    assert ("B",) not in binding_keys
+
+    app._start_job_builder()
+    app.job_builder.name = "new-portable-job"
+    assert app.job_builder.build_profile().schema_version == 2
+
+
+def test_footer_actions_are_contextual_and_prioritized(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app.loaded_job_profile = _portable_job(tmp_path)
+    header = "".join(text for _style, text in app._header_fragments(100))
+    assert "JOB portable-job" in header
+
+    actions = app._browse_footer_actions()
+    fitted = app._fit_footer_actions(actions, 100)
+    assert "N new job" in fitted
+    assert "P plan" in fitted
+    assert "R run" not in fitted
+
+    app.backup_plan = SimpleNamespace(can_run=True)
+    fitted = app._fit_footer_actions(app._browse_footer_actions(), 100)
+    assert "R run" in fitted
+    assert fitted.index("Tab pane") < fitted.index("P plan") < fitted.index("R run")
+
+
+def test_status_messages_use_severity_prefix_and_style(tmp_path):
+    app = CloudHopperTUI(load_config(data_dir=tmp_path / "data"))
+    app._set_status("Could not load directory", level="error")
+
+    status = app._status_fragments(50)[0]
+    assert status[0] == "class:error"
+    assert status[1].startswith(" ERROR  ")
 
 
 def test_settings_screen_shows_machine_settings_without_pane_locations(tmp_path):
@@ -1752,7 +1918,6 @@ def test_job_builder_remote_source_supports_manual_exclusion_rules(tmp_path):
     assert app.job_builder.stage.value == "OPTIONS"
 
 
-
 def test_loaded_portable_job_can_be_planned_without_running(tmp_path, monkeypatch):
     import cloudhopper.tui.app as tui_app
 
@@ -1805,9 +1970,7 @@ def test_loaded_portable_job_can_be_planned_without_running(tmp_path, monkeypatc
     assert app.backup_plan_loading is False
     assert app.backup_run_loading is False
     assert "Plan ready" in app.status
-    assert app.left.rclone_env == {
-        "RCLONE_CONFIG_TEST_ACCESS_TOKEN": "token-for-tests"
-    }
+    assert app.left.rclone_env == {"RCLONE_CONFIG_TEST_ACCESS_TOKEN": "token-for-tests"}
 
 
 def test_sync_job_requires_confirmation_before_executor_runs(tmp_path, monkeypatch):
@@ -1873,7 +2036,6 @@ def test_sync_job_requires_confirmation_before_executor_runs(tmp_path, monkeypat
     assert executor_calls[0][1]["confirm_deletions"] is True
     assert executor_calls[0][1]["account_id"] == "drime-work"
     assert app.backup_result.status == "completed"
-
 
 
 def test_job_library_edits_existing_portable_job_in_place(tmp_path):

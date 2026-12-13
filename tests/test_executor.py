@@ -43,6 +43,7 @@ class FakeDrime:
         self.mtime_error = False
 
         self.trash_calls = []
+
     async def list_workspaces(self):
         return self.workspaces
 
@@ -72,7 +73,6 @@ class FakeDrime:
 
     async def trash_file_entries(self, workspace_id, entry_ids):
         self.trash_calls.append((workspace_id, tuple(entry_ids)))
-
 
 
 class FakeRclone:
@@ -231,8 +231,6 @@ def test_destination_creation_waits_for_explicit_run_confirmation(tmp_path):
     ]
 
 
-
-
 def test_preflight_provisions_with_stable_account_identity(tmp_path):
     source = tmp_path / "file.txt"
     source.write_text("content")
@@ -251,9 +249,13 @@ def test_preflight_provisions_with_stable_account_identity(tmp_path):
     assert binding.rclone_remote.name == RcloneRemoteProvisioner.remote_name(
         "drime-personal"
     )
-    assert binding.rclone_remote.extra_env[
-        f"RCLONE_CONFIG_{binding.rclone_remote.name.upper()}_WORKSPACE_ID"
-    ] == "123"
+    assert (
+        binding.rclone_remote.extra_env[
+            f"RCLONE_CONFIG_{binding.rclone_remote.name.upper()}_WORKSPACE_ID"
+        ]
+        == "123"
+    )
+
 
 def test_destination_missing_after_plan_is_not_created_unless_reviewed(tmp_path):
     profile = _profile(tmp_path)
@@ -384,7 +386,6 @@ def test_preflight_reuses_the_builder_resolved_credential(tmp_path):
     assert rclone.list_calls[0][1][token_key] == "shared-token"
 
 
-
 def test_sync_deletions_require_confirmation_and_use_recoverable_trash(tmp_path):
     candidate = PlannedDeletion("remote-only.txt", 90, 4)
     plan = _plan(_profile(tmp_path), deletion_candidates=(candidate,))
@@ -415,9 +416,7 @@ def test_sync_deletion_refuses_changed_remote_candidates(tmp_path):
 
     with pytest.raises(BackupConflictError, match="changed after planning"):
         asyncio.run(
-            _executor(drime, FakeRclone()).execute(
-                plan, confirm_deletions=True
-            )
+            _executor(drime, FakeRclone()).execute(plan, confirm_deletions=True)
         )
 
     assert drime.trash_calls == []

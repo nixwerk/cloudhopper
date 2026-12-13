@@ -337,9 +337,7 @@ class JobStore:
         )
         self.accounts = tuple(accounts)
 
-    def list(
-        self, *, accounts: Iterable[Any] | None = None
-    ) -> list[StoredJobSummary]:
+    def list(self, *, accounts: Iterable[Any] | None = None) -> list[StoredJobSummary]:
         if not self.directory.is_dir():
             return []
         account_records = self.accounts if accounts is None else tuple(accounts)
@@ -360,6 +358,39 @@ class JobStore:
                     )
                 )
         return summaries
+
+    def resolve_path(
+        self,
+        locator: str | Path,
+        *,
+        accounts: Iterable[Any] | None = None,
+    ) -> Path:
+        text = os.fspath(locator)
+        path = Path(locator).expanduser()
+        if path.is_file():
+            return path
+
+        summaries = self.list(accounts=accounts)
+        match_groups = (
+            [summary for summary in summaries if summary.profile_id == text],
+            [summary for summary in summaries if summary.path.stem == text],
+            [
+                summary
+                for summary in summaries
+                if summary.name == text and not summary.error
+            ],
+        )
+        for matches in match_groups:
+            if len(matches) == 1:
+                return matches[0].path
+            if len(matches) > 1:
+                matching_ids = ", ".join(
+                    summary.profile_id or summary.path.stem for summary in matches
+                )
+                raise ProfileValidationError(
+                    f"job locator is ambiguous; matching profile IDs: {matching_ids}"
+                )
+        raise FileNotFoundError("no saved job matches the locator")
 
     def load(
         self,

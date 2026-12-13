@@ -126,6 +126,7 @@ class BackupExecutor:
         self.provisioner = provisioner or RcloneRemoteProvisioner(rclone)
 
         self.remote_store = remote_store
+
     async def preflight(
         self,
         plan: BackupPlan,
@@ -469,9 +470,7 @@ class BackupExecutor:
         )
         await self.drime.trash_file_entries(
             plan.profile.destination.workspace_id,
-            tuple(
-                candidate.remote_entry_id for candidate in plan.deletion_candidates
-            ),
+            tuple(candidate.remote_entry_id for candidate in plan.deletion_candidates),
         )
         return tuple(
             BackupFileResult(candidate.relative_path, "trashed", None, None)

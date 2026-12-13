@@ -296,5 +296,11 @@ def bootstrap_config(
     if not config.paths.remotes_file.exists():
         atomic_write_text(config.paths.remotes_file, "schema_version = 1\n")
     if first_run:
-        return replace(config, startup_notice="CloudHopper configuration initialized.")
+        return replace(
+            config,
+            startup_notice=(
+                "CloudHopper initialized. Configure an endpoint with E, "
+                "or open Accounts with A."
+            ),
+        )
     return config

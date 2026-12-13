@@ -196,9 +196,7 @@ class DrimeService:
             raise ValueError("workspace_id must be positive")
         ids = tuple(entry_ids)
         if any(
-            isinstance(entry_id, bool)
-            or not isinstance(entry_id, int)
-            or entry_id <= 0
+            isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id <= 0
             for entry_id in ids
         ):
             raise ValueError("Drime entry IDs must be positive integers")

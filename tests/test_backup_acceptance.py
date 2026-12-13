@@ -217,7 +217,6 @@ def test_saved_profile_backup_skips_unchanged_files_and_uploads_same_size_change
     ]
 
 
-
 def test_v2_job_execution_uses_selected_direction_and_account_identity(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -240,6 +239,7 @@ def test_v2_job_execution_uses_selected_direction_and_account_identity(tmp_path)
         def get(account_id):
             assert account_id == "drime-primary"
             return SimpleNamespace(credential_ref="env:ACCOUNT_TOKEN")
+
     executor = BackupExecutor(
         drime,
         rclone,
@@ -247,9 +247,7 @@ def test_v2_job_execution_uses_selected_direction_and_account_identity(tmp_path)
         remote_store=AccountStore(),
     )
 
-    result = asyncio.run(
-        executor.execute(plan)
-    )
+    result = asyncio.run(executor.execute(plan))
     assert credentials.references == [("env:ACCOUNT_TOKEN", None)]
 
     remote_name = RcloneRemoteProvisioner.remote_name("drime-primary")
@@ -257,7 +255,5 @@ def test_v2_job_execution_uses_selected_direction_and_account_identity(tmp_path)
     assert result.status == "completed"
     assert rclone.copy_calls[0][2] == ("data.txt",)
     assert rclone.copy_calls[0][1] == f"{remote_name}:backup/my_pc"
-    assert rclone.list_calls[0][0] == Location.remote_path(
-        remote_name, "backup/my_pc"
-    )
+    assert rclone.list_calls[0][0] == Location.remote_path(remote_name, "backup/my_pc")
     assert drime.files["data.txt"].file_hash == hashlib.sha256(b"job data").hexdigest()

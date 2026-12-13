@@ -8,6 +8,7 @@ from cloudhopper.errors import (
 )
 from cloudhopper.errors import (
     DrimeResponseError,
+    DrimeServiceError,
 )
 from cloudhopper.providers.drime import DrimeService
 
@@ -62,10 +63,10 @@ class FakeClient:
         self.metadata_calls.append((entry_id, last_modified))
         return {"status": "updated"}
 
-
     def delete_file_entries(self, entry_ids, *, delete_forever, workspace_id):
         self.trash_calls.append((entry_ids, delete_forever, workspace_id))
         return {"status": "trashed"}
+
 
 def _entry(**values):
     defaults = {
@@ -267,3 +268,16 @@ def test_authentication_errors_are_typed_and_redacted():
     ) as caught:
         asyncio.run(_service(Client()).list_workspaces())
     assert "token value" not in str(caught.value)
+
+
+def test_unexpected_provider_errors_are_redacted():
+    token = "resolved-secret-token"
+
+    class Client(FakeClient):
+        def get_workspaces(self):
+            raise RuntimeError(f"provider echoed {token}")
+
+    with pytest.raises(DrimeServiceError, match="Drime request failed") as caught:
+        asyncio.run(_service(Client()).list_workspaces())
+
+    assert token not in str(caught.value)

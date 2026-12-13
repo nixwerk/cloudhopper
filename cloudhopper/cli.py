@@ -17,7 +17,6 @@ from cloudhopper.config import (
     AppConfig,
     bootstrap_config,
     default_config_file,
-    example_config,
     load_config,
 )
 from cloudhopper.credentials import CredentialResolutionError, CredentialResolver
@@ -54,23 +53,35 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "doctor", help="Check Python, terminal, rclone and optional integrations"
     )
-    sub.add_parser("remotes", help="List configured rclone remotes")
-    remote = sub.add_parser("remote", help="Manage Drime accounts")
-    remote_commands = remote.add_subparsers(dest="remote_command", required=True)
-    remote_commands.add_parser("list", help="List configured Drime accounts")
-    add_remote = remote_commands.add_parser("add", help="Add a Drime account reference")
-    add_remote.add_argument("id")
-    add_remote.add_argument("label")
-    add_remote.add_argument("--credential-ref", required=True)
-    add_remote.add_argument("--rclone-name")
-    add_remote.add_argument(
-        "--provision", choices=("ephemeral", "managed-config")
+    account = sub.add_parser(
+        "account", aliases=["remote"], help="Manage configured Drime accounts"
     )
-    remove_remote = remote_commands.add_parser("remove", help="Remove a Drime account")
-    remove_remote.add_argument("id")
-    remove_remote.add_argument("--yes", action="store_true", help="Confirm removal")
-    test_remote = remote_commands.add_parser("test", help="Test a Drime account")
-    test_remote.add_argument("id")
+    account_commands = account.add_subparsers(dest="account_command", required=True)
+    account_commands.add_parser("list", help="List configured Drime accounts")
+    add_account = account_commands.add_parser(
+        "add", help="Add a Drime account reference"
+    )
+    add_account.add_argument("id")
+    add_account.add_argument("label")
+    add_account.add_argument("--credential-ref", required=True)
+    add_account.add_argument("--rclone-name")
+    add_account.add_argument("--provision", choices=("ephemeral", "managed-config"))
+    remove_account = account_commands.add_parser(
+        "remove", help="Remove a Drime account record"
+    )
+    remove_account.add_argument("id")
+    remove_account.add_argument("--yes", action="store_true", help="Confirm removal")
+    test_account = account_commands.add_parser("test", help="Test a Drime account")
+    test_account.add_argument("id")
+
+    rclone = sub.add_parser("rclone", help="Inspect rclone remotes")
+    rclone_commands = rclone.add_subparsers(dest="rclone_command", required=True)
+    rclone_remote = rclone_commands.add_parser("remote")
+    rclone_remote_commands = rclone_remote.add_subparsers(
+        dest="rclone_remote_command", required=True
+    )
+    rclone_remote_commands.add_parser("list", help="List configured rclone remotes")
+    sub.add_parser("remotes", help="Deprecated alias for 'rclone remote list'")
     config = sub.add_parser(
         "config", help="Manage machine-wide CloudHopper configuration"
     )
@@ -81,26 +92,39 @@ def _parser() -> argparse.ArgumentParser:
     )
     config_commands.add_parser("show", help="Show resolved machine configuration")
     config_commands.add_parser("validate", help="Validate the configuration file")
-    sub.add_parser("config-example", help="Print a deprecated example configuration")
-    job = sub.add_parser("job", help="Inspect saved backup job profiles")
-    job_commands = job.add_subparsers(dest="job_command", required=True)
-    validate = job_commands.add_parser(
-        "validate", help="Validate a TOML backup profile"
+    sub.add_parser(
+        "config-example",
+        help="Deprecated; use 'config init' and 'config show'",
     )
-    validate.add_argument("profile", type=Path)
-    backup = sub.add_parser("backup", help="Plan or run a Drime backup")
+    job = sub.add_parser("job", help="Manage portable schema-v2 jobs")
+    job_commands = job.add_subparsers(dest="job_command", required=True)
+    job_locator_help = "Saved job path, profile ID, filename stem, or exact job name"
+    validate = job_commands.add_parser(
+        "validate", help="Validate a saved job or external TOML profile"
+    )
+    validate.add_argument("profile", type=Path, help=job_locator_help)
+    job_show = job_commands.add_parser("show", help="Show a saved job")
+    job_show.add_argument("profile", type=Path, help=job_locator_help)
+    backup = sub.add_parser(
+        "backup",
+        help="Legacy schema-v1 backup compatibility commands",
+        description=(
+            "Compatibility-only commands for schema-v1 profiles. "
+            "Use 'job' for portable schema-v2 jobs."
+        ),
+    )
     job_commands.add_parser("list", help="List saved jobs")
     job_import = job_commands.add_parser("import", help="Import a portable job TOML")
     job_import.add_argument("source", type=Path)
     job_import.add_argument("--overwrite", action="store_true")
     job_export = job_commands.add_parser("export", help="Export a portable job TOML")
-    job_export.add_argument("profile", type=Path)
+    job_export.add_argument("profile", type=Path, help=job_locator_help)
     job_export.add_argument("output", type=Path)
     job_export.add_argument("--overwrite", action="store_true")
     job_plan = job_commands.add_parser("plan", help="Preview a portable job")
-    job_plan.add_argument("profile", type=Path)
+    job_plan.add_argument("profile", type=Path, help=job_locator_help)
     job_run = job_commands.add_parser("run", help="Run a portable job")
-    job_run.add_argument("profile", type=Path)
+    job_run.add_argument("profile", type=Path, help=job_locator_help)
     job_run.add_argument(
         "--create-destination",
         action="store_true",
@@ -146,6 +170,10 @@ async def _doctor(config_path: str | None, data_dir: str | None) -> int:
     )
 
 
+def _warn_deprecated(command: str, guidance: str) -> None:
+    print(f"warning: '{command}' is deprecated; {guidance}", file=sys.stderr)
+
+
 def _config_command(args: argparse.Namespace) -> int:
     if args.config_command == "path":
         path = (
@@ -182,18 +210,21 @@ def _config_command(args: argparse.Namespace) -> int:
         ("Config directory", config.paths.config_dir),
         ("Data directory", config.paths.data_dir),
         ("Jobs directory", config.paths.jobs_dir),
-        ("Remote registry", config.paths.remotes_file),
+        ("Account registry", config.paths.remotes_file),
         ("VaultConfig directory", config.paths.vaultconfig_dir),
         ("rclone executable", config.rclone.executable),
         ("rclone config", config.rclone.config_path),
         ("Default provisioning", config.rclone.provision),
+        ("Confirm before run", config.ui.confirm_before_run),
+        ("Confirm destructive sync", config.ui.confirm_destructive_sync),
+        ("Show hidden files", config.ui.show_hidden),
     )
     for label, value in values:
         print(f"{label}: {value}")
     return 0
 
 
-async def _remotes(config_path: str | None, data_dir: str | None) -> int:
+async def _rclone_remote_list(config_path: str | None, data_dir: str | None) -> int:
     config = load_config(config_path, data_dir)
     runner = RcloneRunner(config.rclone_executable, config.rclone_config)
     try:
@@ -213,13 +244,13 @@ def _resolve_credential(resolver: CredentialResolver, reference: str) -> str:
     return resolver.resolve(reference)
 
 
-def _remote_command(
+def _account_command(
     args: argparse.Namespace, config_path: str | None, data_dir: str | None
 ) -> int:
     try:
         config = load_config(config_path, data_dir)
         store = RemoteAccountStore(config.paths.remotes_file)
-        if args.remote_command == "list":
+        if args.account_command == "list":
             table = Table(title="Drime accounts")
             for heading in ("ID", "Label", "Credential", "Provision"):
                 table.add_column(heading)
@@ -232,7 +263,7 @@ def _remote_command(
                 )
             Console().print(table)
             return 0
-        if args.remote_command == "add":
+        if args.account_command == "add":
             account = RemoteAccount(
                 id=args.id,
                 label=args.label,
@@ -244,7 +275,7 @@ def _remote_command(
             store.save(account)
             print(f"Added Drime account: {account.id}")
             return 0
-        if args.remote_command == "remove":
+        if args.account_command == "remove":
             if not args.yes:
                 Console(stderr=True).print(
                     "Account removal requires --yes.", markup=False
@@ -255,7 +286,10 @@ def _remote_command(
                     f"Drime account does not exist: {args.id}", markup=False
                 )
                 return 2
-            print(f"Removed Drime account: {args.id}")
+            print(
+                f"Removed CloudHopper account record: {args.id} "
+                "(credential storage was not changed)."
+            )
             return 0
         account = store.get(args.id)
         if account is None:
@@ -265,7 +299,7 @@ def _remote_command(
             return 2
         return asyncio.run(_test_remote_account(account, config))
     except (OSError, ValueError, CredentialResolutionError, CloudHopperError) as exc:
-        Console(stderr=True).print(f"Remote account error: {exc}", markup=False)
+        Console(stderr=True).print(f"Account command error: {exc}", markup=False)
         return 2
 
 
@@ -304,14 +338,14 @@ def _job_store(config: AppConfig):
     return JobStore(config.paths.jobs_dir, accounts=accounts), remote_store, accounts
 
 
-def _job_validate(
-    path: Path, config_path: str | None, data_dir: str | None
-) -> int:
+def _job_validate(path: Path, config_path: str | None, data_dir: str | None) -> int:
     console = Console()
     try:
         config = load_config(config_path, data_dir)
         store, _remote_store, accounts = _job_store(config)
-        profile = store.load(path, accounts=accounts)
+        profile = store.load(
+            store.resolve_path(path, accounts=accounts), accounts=accounts
+        )
     except (OSError, ValueError, CloudHopperError) as exc:
         Console(stderr=True).print(f"Invalid job profile: {exc}", markup=False)
         return 2
@@ -333,6 +367,64 @@ def _job_validate(
     )
     if profile.needs_rebind:
         console.print("Job needs endpoint rebind before planning.", markup=False)
+    return 0
+
+
+def _job_show(locator: Path, config_path: str | None, data_dir: str | None) -> int:
+    console = Console()
+    try:
+        config = load_config(config_path, data_dir)
+        store, _remote_store, accounts = _job_store(config)
+        path = store.resolve_path(locator, accounts=accounts)
+        profile = store.load(path, accounts=accounts)
+    except (OSError, ValueError, CloudHopperError) as exc:
+        Console(stderr=True).print(f"Could not show job: {exc}", markup=False)
+        return 2
+
+    console.print(f"Job: {profile.name}", markup=False)
+    console.print(f"Profile ID: {profile.profile_id}", markup=False)
+    console.print(f"Schema version: {profile.schema_version}", markup=False)
+    console.print(
+        f"Source: {_format_job_endpoint(profile.source_endpoint)}",
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        f"Destination: {_format_job_endpoint(profile.destination_endpoint)}",
+        markup=False,
+        soft_wrap=True,
+    )
+    console.print(
+        f"Operation: {profile.operation.mode} {profile.operation.direction}",
+        markup=False,
+    )
+    create_destination = "yes" if profile.operation.create_destination else "no"
+    console.print(f"Create destination: {create_destination}", markup=False)
+    exclusion_patterns = ", ".join(profile.filters.exclude) or "none"
+    console.print(
+        f"Exclusions: {len(profile.filters.exclude)} ({exclusion_patterns})",
+        markup=False,
+    )
+    verify = "yes" if profile.comparison.verify_after_transfer else "no"
+    preserve_mtime = "yes" if profile.comparison.preserve_mtime else "no"
+    console.print(
+        f"Comparison: {profile.comparison.algorithm}; "
+        f"verify after transfer: {verify}; preserve mtime: {preserve_mtime}",
+        markup=False,
+    )
+    transfers = profile.rclone.transfers or "default"
+    checkers = profile.rclone.checkers or "default"
+    console.print(
+        f"rclone tuning: transfers={transfers}, checkers={checkers}",
+        markup=False,
+    )
+    console.print(
+        f"Needs rebind: {'yes' if profile.needs_rebind else 'no'}", markup=False
+    )
+    if profile.operation.mode == "sync":
+        console.print(
+            "Deletion confirmation: required for deletion candidates", markup=False
+        )
     return 0
 
 
@@ -382,7 +474,9 @@ def _job_export(
     try:
         config = load_config(config_path, data_dir)
         store, _remote_store, accounts = _job_store(config)
-        profile = store.load(source, accounts=accounts)
+        profile = store.load(
+            store.resolve_path(source, accounts=accounts), accounts=accounts
+        )
         path = store.export_file(profile, output, overwrite=overwrite)
     except (OSError, ValueError, CloudHopperError) as exc:
         Console(stderr=True).print(f"Could not export job: {exc}", markup=False)
@@ -402,7 +496,7 @@ async def _prepare_job_plan(
     RemoteAccount,
 ]:
     store, remote_store, accounts = _job_store(config)
-    profile = store.load(path, accounts=accounts)
+    profile = store.load(store.resolve_path(path, accounts=accounts), accounts=accounts)
     source = profile.source_endpoint
     destination = profile.destination_endpoint
     if not isinstance(source, LocalEndpoint) or not isinstance(
@@ -429,9 +523,14 @@ async def _job_plan(path: Path, config_path: str | None, data_dir: str | None) -
     console = Console()
     try:
         config = load_config(config_path, data_dir)
-        plan, _drime, _resolver, _token, _remote_store, _account = (
-            await _prepare_job_plan(path, config)
-        )
+        (
+            plan,
+            _drime,
+            _resolver,
+            _token,
+            _remote_store,
+            _account,
+        ) = await _prepare_job_plan(path, config)
     except (OSError, ValueError, CredentialResolutionError, CloudHopperError) as exc:
         Console(stderr=True).print(f"Could not plan job: {exc}", markup=False)
         return 2
@@ -650,19 +749,32 @@ def main(argv: list[str] | None = None) -> int:
         return _config_command(args)
     if args.command == "doctor":
         return asyncio.run(_doctor(args.config, args.data_dir))
+    if args.command == "rclone":
+        return asyncio.run(_rclone_remote_list(args.config, args.data_dir))
     if args.command == "remotes":
-        return asyncio.run(_remotes(args.config, args.data_dir))
-    if args.command == "remote":
-        return _remote_command(args, args.config, args.data_dir)
+        _warn_deprecated("cloudhopper remotes", "use 'cloudhopper rclone remote list'.")
+        return asyncio.run(_rclone_remote_list(args.config, args.data_dir))
+    if args.command in {"account", "remote"}:
+        if args.command == "remote":
+            _warn_deprecated("cloudhopper remote", "use 'cloudhopper account'.")
+        return _account_command(args, args.config, args.data_dir)
     if args.command == "config-example":
-        Console(stderr=True).print(
-            "config-example is deprecated; use cloudhopper config init.", markup=False
+        _warn_deprecated(
+            "cloudhopper config-example",
+            "use 'cloudhopper config init' and 'cloudhopper config show'.",
         )
-        print(example_config(), end="")
         return 0
+    if args.command == "backup":
+        _warn_deprecated(
+            "cloudhopper backup",
+            "use 'cloudhopper job' for portable schema-v2 jobs; "
+            "backup remains available for schema-v1 compatibility.",
+        )
     if args.command == "job":
         if args.job_command == "validate":
             return _job_validate(args.profile, args.config, args.data_dir)
+        if args.job_command == "show":
+            return _job_show(args.profile, args.config, args.data_dir)
         if args.job_command == "list":
             return _job_list(args.config, args.data_dir)
         if args.job_command == "import":

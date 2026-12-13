@@ -124,6 +124,7 @@ def test_sync_job_plans_only_nonexcluded_remote_only_deletion_candidates(tmp_pat
     ]
     assert plan.deletion_candidates[0].remote_entry_id == 2
 
+
 def test_missing_destination_plans_uploads_and_only_missing_folder_segments(tmp_path):
     (tmp_path / "report.txt").write_bytes(b"new report")
     drime = FakeDrime(existing_paths={"backup"})

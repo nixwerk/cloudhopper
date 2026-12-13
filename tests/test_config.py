@@ -93,7 +93,10 @@ def test_bootstrap_creates_private_config_jobs_and_registry(tmp_path):
     config = bootstrap_config(config_file)
 
     assert config.config_file == config_file
-    assert config.startup_notice == "CloudHopper configuration initialized."
+    assert config.startup_notice == (
+        "CloudHopper initialized. Configure an endpoint with E, "
+        "or open Accounts with A."
+    )
     assert config_file.is_file()
     assert config.paths.jobs_dir.is_dir()
     assert (

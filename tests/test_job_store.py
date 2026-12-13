@@ -41,6 +41,16 @@ def _profile(source: Path, *, profile_id="profile-1", name="my-pc"):
     )
 
 
+def _job_profile(source: Path, *, profile_id: str, name: str) -> JobProfile:
+    return JobProfile(
+        schema_version=2,
+        profile_id=profile_id,
+        name=name,
+        left=LocalEndpoint(source),
+        right=DrimeEndpoint("drime-personal", 123, "notebook", "backup"),
+    )
+
+
 def test_store_saves_canonical_toml_and_round_trips(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -343,3 +353,68 @@ def test_job_profile_requires_integer_schema_version(tmp_path, schema_version):
             left=LocalEndpoint(tmp_path),
             right=DrimeEndpoint("drime-personal", 123, None, "backup"),
         )
+
+
+def test_job_store_resolves_locators_in_precedence_order(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    directory = tmp_path / "jobs"
+    store = JobStore(directory)
+
+    path_target = directory / "existing-path.toml"
+    store.save(
+        _job_profile(source, profile_id="path-target", name="Path target"),
+        path_target,
+    )
+    id_collision = directory / "id-collision.toml"
+    store.save(
+        _job_profile(source, profile_id=str(path_target), name="ID collision"),
+        id_collision,
+    )
+    assert store.resolve_path(path_target) == path_target
+
+    id_target = store.save(
+        _job_profile(source, profile_id="lookup", name="ID target"),
+        directory / "id-target.toml",
+    )
+    store.save(
+        _job_profile(source, profile_id="stem-collision", name="Stem collision"),
+        directory / "lookup.toml",
+    )
+    assert store.resolve_path("lookup") == id_target
+
+    stem_target = store.save(
+        _job_profile(source, profile_id="stem-target", name="Other name"),
+        directory / "same.toml",
+    )
+    store.save(
+        _job_profile(source, profile_id="name-collision", name="same"),
+        directory / "name-target.toml",
+    )
+    assert store.resolve_path("same") == stem_target
+
+    name_target = store.save(
+        _job_profile(source, profile_id="friendly-id", name="Friendly job"),
+        directory / "friendly-file.toml",
+    )
+    assert store.resolve_path("Friendly job") == name_target
+
+
+def test_job_store_rejects_ambiguous_exact_names(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    directory = tmp_path / "jobs"
+    store = JobStore(directory)
+    store.save(
+        _job_profile(source, profile_id="first", name="Duplicate job"),
+        directory / "first.toml",
+    )
+    store.save(
+        _job_profile(source, profile_id="second", name="Duplicate job"),
+        directory / "second.toml",
+    )
+
+    with pytest.raises(ProfileValidationError, match="locator is ambiguous") as error:
+        store.resolve_path("Duplicate job")
+    assert "first" in str(error.value)
+    assert "second" in str(error.value)

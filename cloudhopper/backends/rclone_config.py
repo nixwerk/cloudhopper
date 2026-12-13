@@ -126,6 +126,7 @@ class RcloneRemoteProvisioner:
         if _REMOTE_NAME.fullmatch(name) is None:
             raise RcloneProvisioningError("generated rclone remote name is invalid")
         return name
+
     @staticmethod
     def environment(name: str, token: str, workspace_id: int) -> dict[str, str]:
         if _REMOTE_NAME.fullmatch(name) is None:

@@ -25,8 +25,6 @@ def test_remote_store_lists_empty_and_saves_account(tmp_path):
     assert store.list() == [_account()]
 
 
-
-
 def test_remote_store_finds_accounts_by_credential_reference(tmp_path):
     store = RemoteAccountStore(tmp_path / "remotes.toml")
     account = _account()
@@ -44,6 +42,7 @@ def test_remote_store_finds_accounts_by_credential_reference(tmp_path):
     store.save(second)
     with pytest.raises(RemoteRegistryError, match="multiple remote accounts"):
         store.find_by_credential_ref(account.credential_ref)
+
 
 def test_remote_store_rejects_duplicate_ids_and_updates(tmp_path):
     store = RemoteAccountStore(tmp_path / "remotes.toml")
